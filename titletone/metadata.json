@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Reads the top of each window and hands its colours to the title bar",
+        "Description[it]": "Legge la cima di ogni finestra e ne passa i colori alla barra del titolo",
+        "EnabledByDefault": true,
+        "Id": "ng_titletone",
+        "License": "GPL",
+        "Name": "NG Title Tone",
+        "Name[it]": "NG Title Tone"
+    }
+}

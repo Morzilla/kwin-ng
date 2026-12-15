@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "The pre-screen of a starting program, as a window of the compositor's own",
+        "EnabledByDefault": true,
+        "Id": "ng_launch",
+        "License": "GPL",
+        "Name": "NG Launch",
+        "Description[it]": "La pre-finestra di un programma in avvio, come finestra del compositore",
+        "Name[it]": "NG Launch"
+    }
+}
