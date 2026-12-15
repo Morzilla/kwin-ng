@@ -520,8 +520,10 @@ public:
         for (auto it = m_fading.constBegin(); it != m_fading.constEnd(); ++it) {
             it.key()->setOpacity(it.value());
         }
-        for (Start &start : m_starts) {
-            delete start.screen;
+        // (each start out of the list before its pre-screen is deleted: see end())
+        while (!m_starts.isEmpty()) {
+            const Start gone = m_starts.takeFirst();
+            delete gone.screen;
         }
         if (m_bouncing) {
             QTimer::singleShot(0, effects, [] {
@@ -675,8 +677,14 @@ private:
                         release(held); // (never left unseen, however the pre-screen went)
                     }
                 }
-                delete m_starts.at(i).screen;
-                m_starts.removeAt(i);
+                // The start is taken out of the list before its pre-screen is deleted. A pre-screen deleted while it
+                // is being resized tells that the resize is finished from inside the delete; whoever listens (see
+                // arrived()) looked the start up, found it still listed with no pre-screen left and ended it a second
+                // time, in here: the entry was removed there, and then once more below with a place in the list
+                // that was no longer its own, another start's or none (found reading the code, review of 2026-12-15;
+                // not seen happening).
+                const Start gone = m_starts.takeAt(i);
+                delete gone.screen;
                 return;
             }
         }
