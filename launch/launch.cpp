@@ -652,6 +652,30 @@ public:
                 now.start();
                 m_activatedAt = now.msecsSinceReference();
             }
+            // (a debugging aid, with the file "focus" beside "debug": when the active window changes, and when each
+            // window is next damaged, by the system's monotonic clock, to set against what the programs log)
+            if (chatty() && QFileInfo::exists(aid(QStringLiteral("focus")))) {
+                QElapsedTimer now;
+                now.start();
+                tell(QStringLiteral("FOCUS %1 active: \"%2\"").arg(now.msecsSinceReference()).arg(window ? window->caption() : QStringLiteral("none")));
+                const QList<EffectWindow *> all = effects->stackingOrder();
+                for (EffectWindow *w : all) {
+                    if (w->isDeleted() || !w->isNormalWindow() || m_focusSeen.contains(w)) {
+                        continue;
+                    }
+                    m_focusSeen.insert(w);
+                    connect(w, &EffectWindow::windowDamaged, this, [this](EffectWindow *damaged) {
+                        QElapsedTimer at;
+                        at.start();
+                        if (chatty() && at.msecsSinceReference() - m_activatedAt < 600) {
+                            tell(QStringLiteral("FOCUS %1 damaged: \"%2\"").arg(at.msecsSinceReference()).arg(damaged->caption()));
+                        }
+                    });
+                    connect(w, &QObject::destroyed, this, [this, w] {
+                        m_focusSeen.remove(w);
+                    });
+                }
+            }
             guard();
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
@@ -1772,6 +1796,11 @@ public:
             }
         }
         if (m_film.running) {
+            // (a frame at every refresh while the film runs, also when nothing changes; asked for a moment later:
+            // a repaint asked for from inside the painting did not come)
+            QTimer::singleShot(0, this, [] {
+                effects->addRepaintFull();
+            });
             const Rect device = viewport.mapToDeviceCoordinatesAligned(m_film.area);
             const QSize whole = renderTarget.size();
             if (device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
@@ -2005,6 +2034,7 @@ private:
         QString program;
         QElapsedTimer since;
     };
+    QSet<EffectWindow *> m_focusSeen; // (debugging: the windows whose damage is told, see the constructor)
     bool m_guarding = false; // KWin's guard against focus stealing is raised by this effect: see guard()
     FocusStealingPreventionLevel m_levelBefore = FocusStealingPreventionLevel::Low;
     QPointer<Window> m_activated; // the window that last became the active one, and when (ms of the monotonic clock)
