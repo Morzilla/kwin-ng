@@ -209,7 +209,7 @@ public:
         setIcon(icon);
         setFlags(bare ? (Qt::Window | Qt::FramelessWindowHint)
                       : (Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint));
-        setMinimumSize(QSize(240, 160));
+        setMinimumSize(kind == Chosen::Tile ? QSize(120, 90) : QSize(240, 160));
         QSurfaceFormat format = requestedFormat();
         format.setAlphaBufferSize(8);
         setFormat(format);
@@ -296,6 +296,14 @@ protected:
             painter.setPen(QPen(faded(m_dark ? 0.14 : 0.10), 1));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(sheetRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        }
+
+        if (m_kind == Chosen::Tile) {
+            // (a card, not a window: who is coming, and under it a line of the accent that runs as the style "line"
+            // does, whatever the style; with "still" it is drawn once and stays)
+            paintWho(painter, QRectF(0, 0, width(), height() - 26), 48, false);
+            runLine(painter, QRectF(24, height() - 26, width() - 48, 3));
+            return;
         }
 
         // a bare sheet has a title row of its own: the program's icon and name, three dots for the buttons
@@ -681,6 +689,7 @@ private:
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
         Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
+        RectF expected; // the kind "tile": where the program's window is to go, if a place of it is remembered
         QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
         bool serialKnown = false;
         quint32 serial = 0; // the compositor's count of events at that moment: what the user did after it has a later one
@@ -879,11 +888,21 @@ private:
         // (the outline is always one: a title bar over a sheet that is nearly not there would be the only thing
         // seen of it. As any bare sheet it has no frame to be held by, and is moved the way a window without a title
         // bar is, with Meta and the mouse; the hand-over of a drag is the same.)
-        const bool bare = (start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool()) || start->kind == Chosen::Outline;
+        // The tile is a small card and not the window to come: it is as large as a card, it stands in the middle of
+        // the place where the window is expected, and that place is kept in the start (expected) for the window,
+        // which must not be given the card's. With no place remembered the card is where KWin puts a new window of
+        // its size, nothing is expected, and the program's window is left where KWin and the program put it and as
+        // large: the 900x600 of the other kinds is the pre-screen's own size, which the window then continues; a
+        // card has no size to continue.
+        const bool small = start->kind == Chosen::Tile;
+        const auto cardAt = [](const RectF &place) {
+            return RectF(place.x() + (place.width() - 220) / 2, place.y() + (place.height() - 150) / 2, 220, 150);
+        };
+        const bool bare = (start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool()) || start->kind == Chosen::Outline || small;
         auto *screen = new PreScreen(start->name, start->icon, start->shape, bare, start->kind);
         start->screen = screen;
         const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
-        screen->resize(known.isValid() ? known.size() : QSize(900, 600));
+        screen->resize(small ? QSize(220, 150) : known.isValid() ? known.size() : QSize(900, 600));
         screen->show();
         Window *window = workspace()->findInternal(screen);
         if (!window) {
@@ -892,7 +911,10 @@ private:
         }
         if (known.isValid()) {
             // (the place remembered is the whole frame's, title bar included)
-            window->moveResize(RectF(known));
+            window->moveResize(small ? cardAt(RectF(known)) : RectF(known));
+            if (small) {
+                start->expected = RectF(known);
+            }
         }
         // A program whose window was maximized last time: its pre-screen is maximized too. The place kept for it is
         // the one it goes back to when it is no longer maximized; shown there, the pre-screen of a maximized Firefox
@@ -906,14 +928,20 @@ private:
             // (a window of the compositor's own cannot be maximized as a program's can, the request does nothing: it
             // is given the room a maximized window fills)
             start->maximized = true;
-            window->moveResize(area);
+            window->moveResize(small ? cardAt(area) : area);
+            if (small) {
+                start->expected = area;
+            }
         } else if (known.isValid() && area.isValid()) {
-            RectF inside = window->frameGeometry();
+            RectF inside = small ? RectF(known) : window->frameGeometry();
             inside.setWidth(qMin(inside.width(), area.width()));
             inside.setHeight(qMin(inside.height(), area.height()));
             inside.moveLeft(qBound(area.left(), inside.left(), area.right() - inside.width()));
             inside.moveTop(qBound(area.top(), inside.top(), area.bottom() - inside.height()));
-            if (inside != window->frameGeometry()) {
+            if (small) {
+                start->expected = inside;
+                window->moveResize(cardAt(inside));
+            } else if (inside != window->frameGeometry()) {
                 window->moveResize(inside);
             }
         }
@@ -988,8 +1016,13 @@ private:
             connect(window, &QObject::destroyed, this, [this, window] {
                 m_early.remove(window);
             });
-            tell(QStringLiteral("%1: its window is being made, told %2").arg(start->program, rectText(screen->frameGeometry())));
-            window->moveResize(screen->frameGeometry());
+            // (the tile is not the size of a window: the window is told the place expected for it, if there is one)
+            const RectF told = start->kind == Chosen::Tile ? start->expected : screen->frameGeometry();
+            if (start->kind == Chosen::Tile && !told.isValid()) {
+                return;
+            }
+            tell(QStringLiteral("%1: its window is being made, told %2").arg(start->program, rectText(told)));
+            window->moveResize(told);
         };
         connect(window, &Window::desktopFileNameChanged, this, early);
         early();
@@ -1038,7 +1071,8 @@ private:
             return;
         }
         w->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
-        if (screen->isInteractiveResize()) {
+        if (screen->isInteractiveResize() && start->kind != Chosen::Tile) {
+            // (not the tile: its size is not the window's, there is nothing of a resize to carry over; see take())
             // The pre-screen is being resized by an edge or a corner. The window cannot take that up as it takes up
             // a drag: its size changes only when the program has drawn it anew, so for a moment it is not where the
             // pointer holds it, and the resize went on from the wrong place (2026-12-14). It waits unseen instead,
@@ -1079,11 +1113,15 @@ private:
         // (held by the pointer at this moment: the pre-screen is let go where it is, and the program's window is taken
         // up in its place under the same pointer, so the drag goes on with the real window. Before, the pre-screen
         // went away under the hand and the drag ended there)
-        const bool dragged = screen->isInteractiveMove();
-        if (dragged) {
+        // (The tile is a card that stands for the window, not the window to come: one that is being moved, or
+        // resized, is let go and nothing is handed over; the window goes where it is expected, not where the card
+        // is or was taken to, and not at the card's size. With no place expected it is not moved at all.)
+        const bool small = start->kind == Chosen::Tile;
+        const bool dragged = !small && screen->isInteractiveMove();
+        if (dragged || (small && (screen->isInteractiveMove() || screen->isInteractiveResize()))) {
             screen->endInteractiveMoveResize();
         }
-        const RectF place = screen->frameGeometry();
+        const RectF place = small ? start->expected : screen->frameGeometry();
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
         // a starting entry in place of the program's icon for seconds after the window was closed (2026-12-14). The
@@ -1113,14 +1151,14 @@ private:
             if (window->maximizeMode() != MaximizeFull) {
                 window->setMaximize(true, true);
             }
-        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen()) {
+        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && (!small || place.isValid())) {
             window->moveResize(place);
             if (dragged) {
                 const bool taken = window->performMousePressCommand(Options::MouseUnrestrictedMove, effects->cursorPos());
                 tell(QStringLiteral("%1: the pre-screen was being dragged, the drag %2").arg(start->program, taken ? QStringLiteral("goes on with the window") : QStringLiteral("could not be handed over")));
             }
         }
-        tell(QStringLiteral("%1: its window is there, put at %2 (it came at %3)").arg(start->program, rectText(place), rectText(w->frameGeometry())));
+        tell(QStringLiteral("%1: its window is there, %2 (it came at %3)").arg(start->program, place.isValid() ? QStringLiteral("put at ") + rectText(place) : QStringLiteral("left where it came"), rectText(w->frameGeometry())));
         if (EffectWindow *screenEffect = screen->effectWindow()) {
             screenEffect->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
         }
