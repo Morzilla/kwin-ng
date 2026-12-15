@@ -1336,6 +1336,24 @@ private:
             }
             tell(QStringLiteral("%1: its window is being made, told %2").arg(start->program, rectText(told)));
             window->moveResize(told);
+            // The pre-screen moved or resized by hand after this, while the program is still loading: the window
+            // is told again. What it was told here stays with it as something to do when it has drawn; told a
+            // place and then put in another at the hand-over, it went back to the first the moment its content
+            // came (he dragged a pre-screen and the window, when it showed, was where the pre-screen had been;
+            // 2026-12-15).
+            if (start->kind != Chosen::Tile) {
+                const QString token = start->token;
+                const QPointer<Window> made(window);
+                connect(screen, &Window::interactiveMoveResizeFinished, this, [this, token, made] {
+                    for (const Start &known : std::as_const(m_starts)) {
+                        Window *moved = known.token == token ? windowOf(known) : nullptr;
+                        if (moved && made && !known.windowCame) {
+                            tell(QStringLiteral("%1: the pre-screen was moved while its window is being made: told %2").arg(known.program, rectText(moved->frameGeometry())));
+                            made->moveResize(moved->frameGeometry());
+                        }
+                    }
+                });
+            }
         };
         connect(window, &Window::desktopFileNameChanged, this, early);
         early();
@@ -1351,8 +1369,14 @@ private:
     void guard()
     {
         bool wanted = false;
+        Window *active = workspace()->activeWindow();
         for (const Start &start : std::as_const(m_starts)) {
-            if (!start.windowCame && elsewhere(start, nullptr)) {
+            // (not the program's own window, made the active one as it is mapped, a moment before this effect hears
+            // of it: it was taken for another window the user had gone to, and the guard went up and down again
+            // at every start; seen in the trace, 2026-12-15)
+            const QString theirs = active ? active->desktopFileName() : QString();
+            const bool own = !theirs.isEmpty() && (start.program.compare(theirs, Qt::CaseInsensitive) == 0 || start.alike.contains(theirs, Qt::CaseInsensitive)) && !start.before.contains(QPointer<Window>(active));
+            if (!start.windowCame && !own && elsewhere(start, nullptr)) {
                 wanted = true;
             }
         }
@@ -1526,6 +1550,31 @@ private:
             }
         } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && (!small || place.isValid())) {
             window->moveResize(place);
+            if (!dragged) {
+                // (and kept there for its first moments: a place it was told earlier, see created(), is still taken
+                // when the program answers that request, after this one. Not once the user has it in hand.)
+                const QPointer<Window> kept(window);
+                const QPointF where = place.topLeft();
+                const QSizeF size = place.size();
+                const QString name = start->program;
+                auto since = std::make_shared<QElapsedTimer>();
+                since->start();
+                auto watch = std::make_shared<QMetaObject::Connection>();
+                *watch = connect(window, &Window::frameGeometryChanged, this, [this, kept, where, size, name, since, watch] {
+                    // (only a move by itself, the size as it was. A window maximized in its first moments, by a
+                    // double click on its title bar, was put back with its corner where it had been, as large as
+                    // the screen and hanging out of it: his find, 2026-12-15. Any other size ends the watch.)
+                    if (!kept || since->elapsed() > 1500 || kept->isInteractiveMove() || kept->isInteractiveResize()
+                        || qAbs(kept->frameGeometry().width() - size.width()) > 1 || qAbs(kept->frameGeometry().height() - size.height()) > 1) {
+                        disconnect(*watch);
+                        return;
+                    }
+                    if (kept->maximizeMode() == MaximizeRestore && !kept->isFullScreen() && kept->frameGeometry().topLeft() != where) {
+                        tell(QStringLiteral("%1: its window went to %2 by itself, put back at %3,%4").arg(name, rectText(kept->frameGeometry())).arg(where.x()).arg(where.y()));
+                        kept->move(where);
+                    }
+                });
+            }
             if (dragged) {
                 const bool taken = window->performMousePressCommand(Options::MouseUnrestrictedMove, effects->cursorPos());
                 tell(QStringLiteral("%1: the pre-screen was being dragged, the drag %2").arg(start->program, taken ? QStringLiteral("goes on with the window") : QStringLiteral("could not be handed over")));
@@ -1572,6 +1621,51 @@ private:
             release(w);
             QTimer::singleShot(60, this, finish);
             return;
+        }
+        // The pre-screen taken by the pointer after this moment, while its window is held back or the one is fading
+        // into the other (a third of a second or so: with a program that loads in under a second, just when the
+        // hand gets there). The pre-screen was on its way out: the drag stopped under the hand when it was deleted,
+        // and the window was where the pre-screen had been (he found it with Discover every time, 2026-12-15).
+        // The window is shown at once in the pre-screen's place and takes the drag up, as when the pre-screen is
+        // already in the hand at the hand-over. A resize begun then is ended: the window keeps its size.
+        {
+            const QPointer<Window> grabbed(screen);
+            const QPointer<Window> coming(window);
+            auto once = std::make_shared<bool>(false);
+            connect(screen, &Window::interactiveMoveResizeStarted, this, [this, token, grabbed, coming, w, finish, once] {
+                if (*once || !grabbed || !coming) {
+                    return;
+                }
+                bool known = false;
+                for (const Start &start : std::as_const(m_starts)) {
+                    known = known || start.token == token;
+                }
+                if (!known) {
+                    return;
+                }
+                *once = true;
+                const bool moving = grabbed->isInteractiveMove();
+                grabbed->endInteractiveMoveResize();
+                if (m_shot.wanted) {
+                    // (the picture of the hand-over was not taken yet: there is none)
+                    m_shot.wanted = false;
+                    m_shot.taken = {};
+                    m_shot.then = {};
+                }
+                if (EffectWindow *gone = grabbed->effectWindow()) {
+                    m_unseen.insert(gone);
+                    gone->addRepaintFull();
+                }
+                release(w);
+                if (moving && coming->maximizeMode() == MaximizeRestore && !coming->isFullScreen()) {
+                    coming->moveResize(grabbed->frameGeometry());
+                    const bool taken = coming->performMousePressCommand(Options::MouseUnrestrictedMove, effects->cursorPos());
+                    tell(QStringLiteral("the pre-screen was taken by the pointer during the hand-over: the drag %1").arg(taken ? QStringLiteral("goes on with the window") : QStringLiteral("could not be handed over")));
+                } else {
+                    tell(QStringLiteral("the pre-screen was taken by the pointer during the hand-over: let go, the window is shown"));
+                }
+                QTimer::singleShot(60, this, finish);
+            });
         }
         // Not at once. A window's first pictures are often an empty sheet, black or white, and what it really shows
         // comes some moments later (Discover, System Settings, most programs made with QML). Shown then, that sheet
