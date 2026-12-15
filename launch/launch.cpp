@@ -1308,6 +1308,29 @@ private:
         // all the same, a slow program's window took the keys from the window the user was typing in (found reading
         // the code, review of 2026-12-15). With the pre-screen in the hand (dragged, or let go of a resize just now)
         // the pre-screen is what the user chose, whichever window is the active one: its window is made active.
+        if (chatty()) {
+            Window *active = workspace()->activeWindow();
+            QElapsedTimer now;
+            now.start();
+            tell(QStringLiteral("%1: at the hand-over the active window is \"%2\" (%3), last activated \"%4\" %5 ms ago, the start began %6 ms ago, elsewhere %7")
+                     .arg(start->program, active ? active->caption() : QStringLiteral("none"), active ? active->resourceClass() : QString(),
+                          m_activated ? m_activated->caption() : QStringLiteral("none"))
+                     .arg(now.msecsSinceReference() - m_activatedAt)
+                     .arg(start->since.elapsed())
+                     .arg(elsewhere(*start, window)));
+            const QList<EffectWindow *> order = effects->stackingOrder();
+            for (EffectWindow *other : order) {
+                if (!other->isDeleted() && other->isOnCurrentDesktop() && !other->isMinimized()) {
+                    tell(QStringLiteral("   stacked: \"%1\" class %2 dock %3 appletPopup %4 popup %5 keepAbove %6 internal %7")
+                             .arg(other->caption(), other->windowClass())
+                             .arg(other->isDock())
+                             .arg(other->isAppletPopup())
+                             .arg(other->isPopupWindow())
+                             .arg(other->keepAbove())
+                             .arg(other->window() && other->window()->isInternal()));
+                }
+            }
+        }
         if (start->over && (dragged || unseen || !elsewhere(*start, window))) {
             workspace()->activateWindow(window, true);
         } else if (start->over) {
@@ -1589,6 +1612,12 @@ private:
 public:
     bool isActive() const override
     {
+        // (also while a pre-screen is up: what belongs above it is painted over it at every frame, see paintOver())
+        for (const Start &start : m_starts) {
+            if (start.screen) {
+                return true;
+            }
+        }
         return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty();
     }
 
@@ -1668,7 +1697,7 @@ public:
                     continue;
                 }
                 WindowPaintData data;
-                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region(viewport.mapToDeviceCoordinatesAligned(both)), data);
+                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, qEnvironmentVariableIsSet("NG_LAUNCH_OVER_ALL") ? Region::infinite() : Region(viewport.mapToDeviceCoordinatesAligned(both)), data); if (chatty()) { tell(QStringLiteral("   painted over: %1 %2,%3 %4x%5").arg(w->windowClass()).arg(both.x()).arg(both.y()).arg(both.width()).arg(both.height())); }
             }
         }
     }
