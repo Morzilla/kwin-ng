@@ -44,6 +44,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QLinearGradient>
+#include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -210,13 +211,25 @@ public:
         setIcon(icon);
         setFlags(bare ? (Qt::Window | Qt::FramelessWindowHint)
                       : (Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint));
-        setMinimumSize(kind == Chosen::Tile ? QSize(120, 90) : QSize(240, 160));
+        setMinimumSize(kind == Chosen::Tile ? QSize(120, 90) : kind == Chosen::Discreet ? QSize(60, 24) : QSize(240, 160));
+        if (kind == Chosen::Discreet) {
+            // The pill is not a window to work with: it takes no focus, is in no task bar, stays over the windows
+            // and lets the clicks through. It is made as a tool tip is. The compositor's own windows of that kind
+            // are neither placed nor moved by it, have no frame and are not given the focus (so the headers and
+            // KWin's own tool tips say; what the task bar and the stacking make of one is asked for by name as
+            // well, in LaunchEffect::showPill()).
+            setFlags(Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput);
+            const bool italian = QLocale().language() == QLocale::Italian;
+            m_label = name.isEmpty() ? (italian ? QStringLiteral("Apro…") : QStringLiteral("Opening…"))
+                                     : (italian ? QStringLiteral("Apro %1…") : QStringLiteral("Opening %1…")).arg(name);
+        }
         QSurfaceFormat format = requestedFormat();
         format.setAlphaBufferSize(8);
         setFormat(format);
         // (what is behind the glass is blurred, as behind the program's window: the whole of it. Not behind the
         // outline, which is there to let what is behind be seen as it is.)
-        if (kind != Chosen::Outline) {
+        // (nor behind the pill: the blur is of the whole rectangle, and would show its corners round the pill)
+        if (kind != Chosen::Outline && kind != Chosen::Discreet) {
             setProperty("kwin_blur", QVariant::fromValue(QRegion()));
         }
 
@@ -236,6 +249,13 @@ public:
         }
     }
 
+    // how large the pill of the kind "discreet" is: the icon, what it says, and no wider than 420
+    QSize pillSize() const
+    {
+        const QFontMetricsF metrics(QGuiApplication::font());
+        return QSize(qMin(420, 36 + int(std::ceil(metrics.horizontalAdvance(m_label))) + 16), 34);
+    }
+
 protected:
     void paintEvent(QPaintEvent *) override
     {
@@ -252,6 +272,22 @@ protected:
             return c;
         };
         const qreal radius = 14.0;
+        if (m_kind == Chosen::Discreet) {
+            // (the pill: the window colour nearly whole, round at both ends, the icon, "Opening …", and under the
+            // words a line of the accent that runs as the style "line" does; with "still" it is drawn once)
+            const QRectF pill = sheetRect.adjusted(0.5, 0.5, -0.5, -0.5);
+            QColor sheet = m_window;
+            sheet.setAlphaF(0.94);
+            painter.setPen(QPen(faded(m_dark ? 0.16 : 0.12), 1));
+            painter.setBrush(sheet);
+            painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2);
+            m_icon.paint(&painter, QRect(12, (height() - 16) / 2, 16, 16));
+            const QRectF words(36, 0, width() - 36 - 16, height() - 4);
+            painter.setPen(m_text);
+            painter.drawText(words, Qt::AlignLeft | Qt::AlignVCenter, QFontMetricsF(painter.font()).elidedText(m_label, Qt::ElideRight, words.width() + 1));
+            runLine(painter, QRectF(words.left(), height() - 8, words.width(), 2));
+            return;
+        }
         if (m_bare) {
             // (a sheet with no frame round it: its own round corners and hairline)
             QPainterPath clip;
@@ -573,6 +609,7 @@ private:
     }
 
     QString m_name;
+    QString m_label; // the kind "discreet": what the pill says
     QIcon m_icon;
     Shape m_shape;
     bool m_bare;
@@ -647,6 +684,9 @@ public:
         while (!m_starts.isEmpty()) {
             const Start gone = m_starts.takeFirst();
             delete gone.screen;
+        }
+        for (const QPointer<PreScreen> &leaving : std::as_const(m_leaving)) {
+            delete leaving; // (a pill caught while it fades)
         }
         // KWin's bouncing icon is left as it was found, on or off. (Only "on" was given back: with "bounce" chosen
         // on a system where it was off, this effect loaded it and left it loaded behind itself; review of 2026-12-15.)
@@ -875,6 +915,18 @@ private:
                 // that was no longer its own, another start's or none (found reading the code, review of 2026-12-15;
                 // not seen happening).
                 const Start gone = m_starts.takeAt(i);
+                if (gone.kind == Chosen::Discreet && gone.screen) {
+                    // (the pill does not vanish, it fades: however its start ended, the window there or not)
+                    if (Window *pill = windowOf(gone)) {
+                        const QPointer<PreScreen> leaving = gone.screen;
+                        m_leaving.removeAll(QPointer<PreScreen>()); // (those that are gone already)
+                        m_leaving.append(leaving);
+                        fade(pill, pill->opacity(), 0.0, 220, [leaving] {
+                            delete leaving;
+                        });
+                        return;
+                    }
+                }
                 delete gone.screen;
                 return;
             }
@@ -883,8 +935,45 @@ private:
 
     // ---- the pre-screen
 
+    // The kind "discreet": no window where the program's is going to be, a small pill at the top of the screen in
+    // use, in the middle, 14 px under the top of the room the panels leave (under a panel at the top, not over it).
+    // The program's window is not this effect's business then: it is not told a place or a size, not held, not
+    // moved, and opens as it does without NG Launch, with the compositor's own animation. The pill fades when the
+    // window is there or the start ends (see arrived() and end()).
+    void showPill(Start *start)
+    {
+        auto *screen = new PreScreen(start->name, start->icon, start->shape, true, Chosen::Discreet);
+        start->screen = screen;
+        const QSize size = screen->pillSize();
+        screen->resize(size);
+        screen->show();
+        Window *window = workspace()->findInternal(screen);
+        if (!window) {
+            tell(QStringLiteral("%1: the pill is not a window of the compositor's").arg(start->program));
+            return;
+        }
+        LogicalOutput *output = workspace()->activeOutput();
+        const RectF area = output ? workspace()->clientArea(MaximizeArea, output) : workspace()->clientArea(MaximizeArea, window);
+        window->moveResize(RectF(area.x() + (area.width() - size.width()) / 2, area.y() + 14, size.width(), size.height()));
+        window->setKeepAbove(true);
+        window->setSkipTaskbar(true);
+        window->setSkipPager(true);
+        window->setSkipSwitcher(true);
+        if (EffectWindow *effect = window->effectWindow()) {
+            effect->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+            effect->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+        }
+        window->setOpacity(0.0);
+        fade(window, 0.0, 1.0, 140);
+        tell(QStringLiteral("%1: a pill at %2").arg(start->program, rectText(window->frameGeometry())));
+    }
+
     void show(Start *start)
     {
+        if (start->kind == Chosen::Discreet) {
+            showPill(start);
+            return;
+        }
         // (a program that draws its own title bar, as its last window had no frame of the compositor's: a bare sheet)
         // (of a start that may be any of several programs nothing remembered is used: see started())
         // (the outline is always one: a title bar over a sheet that is nearly not there would be the only thing
@@ -1021,6 +1110,9 @@ private:
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
             }
+            if (start->kind == Chosen::Discreet) {
+                return; // (the window is left to itself: see showPill())
+            }
             if (start->window && start->window != window && !start->window->isDeleted()) {
                 return; // (the start has its window already: see arrived())
             }
@@ -1080,6 +1172,11 @@ private:
             // (a quick program: there before its pre-screen)
             tell(QStringLiteral("%1: its window is there before the pre-screen").arg(start->program));
             end(token, QString());
+            return;
+        }
+        if (start->kind == Chosen::Discreet) {
+            // (nothing to take the place of: the window opens by itself, the pill goes)
+            end(token, QStringLiteral("its window is there"));
             return;
         }
         w->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
@@ -1665,6 +1762,7 @@ private:
     }
 
     QList<Start> m_starts;
+    QList<QPointer<PreScreen>> m_leaving; // pills whose start is over, while they fade (see end())
     QSet<Window *> m_early;
     QHash<Window *, qreal> m_fading; // windows in a fade, and the opacity each is heading for
     struct Held {
