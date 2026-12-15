@@ -66,8 +66,21 @@ NG Title Tone has one switch, `TitleTone` in group `Common` of the same file.
 
 ## When something is wrong
 
-`touch /tmp/ng-launch-debug` (or `/tmp/ng-titletone-debug`) makes the effect tell what it does in the journal
-(`journalctl --user -f | grep ng_`); remove the file to stop. Please open an issue with those lines.
+A file `debug` in the folder `ng-launch` (or `ng-titletone`) of your runtime folder makes the effect tell what it
+does in the journal:
+
+```sh
+mkdir -p "$XDG_RUNTIME_DIR/ng-launch" && touch "$XDG_RUNTIME_DIR/ng-launch/debug"
+journalctl --user -f | grep ng_
+```
+
+Remove the file to stop. Please open an issue with those lines. (Starting KWin with `NG_LAUNCH_DEBUG=1` or
+`NG_TITLETONE_DEBUG=1` in its environment does the same.)
+
+Two more aids of NG Launch, for looking at what was on the screen: a folder `looks` beside `debug` (and `debug`
+there too) keeps a picture of each starting window every time it is looked at, a folder `film` keeps the top of
+the pre-screen's place frame by frame for four seconds. They are pictures of your windows: look at them before
+you attach any. The runtime folder is yours alone and is emptied when you log out.
 
 ## Licence
 

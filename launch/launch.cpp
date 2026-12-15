@@ -12,7 +12,7 @@
 // its name; the program is found from the icon among the installed ones.
 // The places are kept in the same file as the first NG Launch's (~/.config/ng-launch/places.conf).
 //
-// NG_LAUNCH_DEBUG=1 (or a file /tmp/ng-launch-debug) tells what it does; NG_LAUNCH_TRIAL=program opens that
+// NG_LAUNCH_DEBUG=1 (or a file $XDG_RUNTIME_DIR/ng-launch/debug) tells what it does; NG_LAUNCH_TRIAL=program opens that
 // program's pre-screen for a few seconds a moment after the effect is loaded.
 
 #include <effect/effect.h>
@@ -50,6 +50,7 @@
 #include <QRasterWindow>
 #include <QSet>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVariantAnimation>
@@ -114,10 +115,24 @@ const int Settled = 80; // ms a held window's look has to stay the same before i
 const int HoldLongest = 1500; // ms a program's window is held back at most, waiting for it to show something
 const int AfterOver = 2500; // ms a pre-screen stays after a start that was told over without a window
 
+// The debugging aids are switched on by hand, with a file or a folder made in $XDG_RUNTIME_DIR/ng-launch (they can be
+// made and removed while KWin runs, whose environment cannot be changed then):
+//   debug  a file: the effect tells what it does (as NG_LAUNCH_DEBUG does)
+//   looks  a folder, with "debug": what each held window showed, as pictures (see look())
+//   film   a folder: the top of the pre-screen's place on the screen, frame by frame (see show())
+// They were in /tmp, where any user of the machine can make them: the pictures of this user's windows were then
+// written to a folder of somebody else's making (review of 2026-12-15). The runtime folder is the user's alone.
+// (no such folder known: an empty name, which no file has, and the aids are off)
+QString aid(const QString &name)
+{
+    static const QString folder = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-launch/") + name;
+}
+
 bool chatty()
 {
     static const bool byEnvironment = qEnvironmentVariableIsSet("NG_LAUNCH_DEBUG");
-    return byEnvironment || QFileInfo::exists(QStringLiteral("/tmp/ng-launch-debug"));
+    return byEnvironment || QFileInfo::exists(aid(QStringLiteral("debug")));
 }
 
 void tell(const QString &text)
@@ -756,7 +771,7 @@ private:
         }
         window->setOpacity(0.0);
         fade(window, 0.0, 1.0, 140);
-        if (QFileInfo(QStringLiteral("/tmp/ng-launch-film")).isDir() && !m_film.running) {
+        if (QFileInfo(aid(QStringLiteral("film"))).isDir() && !m_film.running) {
             // (a debugging aid: with that folder there, the top of this place on the screen is kept frame by frame
             // for four seconds, as it is really shown, and written there at the end)
             m_film.running = true;
@@ -1057,7 +1072,7 @@ private:
             return;
         }
         found->told = true;
-        if (chatty() && QFileInfo(QStringLiteral("/tmp/ng-launch-looks")).isDir()) {
+        if (chatty() && QFileInfo(aid(QStringLiteral("looks"))).isDir()) {
             QElapsedTimer since;
             since.start();
             m_looking.insert(w, since);
@@ -1143,14 +1158,14 @@ private:
         if (image.isNull()) {
             return result;
         }
-        if (chatty() && QFileInfo(QStringLiteral("/tmp/ng-launch-looks")).isDir()) {
+        if (chatty() && QFileInfo(aid(QStringLiteral("looks"))).isDir()) {
             // (for looking at what a window showed and when: a folder made by hand turns this on)
             static QElapsedTimer clock;
             static int number = 0;
             if (!clock.isValid()) {
                 clock.start();
             }
-            image.save(QStringLiteral("/tmp/ng-launch-looks/%1-%2ms.png").arg(++number, 4, 10, QLatin1Char('0')).arg(clock.elapsed()));
+            image.save(aid(QStringLiteral("looks/%1-%2ms.png")).arg(++number, 4, 10, QLatin1Char('0')).arg(clock.elapsed()));
         }
         // (colours told apart by their upper four bits a channel; how many pixels are not of the commonest one)
         QHash<quint32, int> seen;
@@ -1222,7 +1237,7 @@ public:
                 m_film.running = false;
                 int number = 0;
                 for (const auto &frame : std::as_const(m_film.frames)) {
-                    frame.second.save(QStringLiteral("/tmp/ng-launch-film/%1-%2ms.png").arg(++number, 4, 10, QLatin1Char('0')).arg(frame.first));
+                    frame.second.save(aid(QStringLiteral("film/%1-%2ms.png")).arg(++number, 4, 10, QLatin1Char('0')).arg(frame.first));
                 }
                 m_film.frames.clear();
             } else {

@@ -12,6 +12,7 @@
 
 #include <QFileInfo>
 #include <QImage>
+#include <QStandardPaths>
 #include <QVariant>
 
 #include <epoxy/gl.h>
@@ -30,8 +31,15 @@ const qint64 Pause = 600; // ms between two readings of one window
 const qint64 Settle = 350; // ms a new window is left alone before its first reading
 const qint64 Confirm = 220; // ms after which a new reading is read again, to see that it stays
 const bool ChattyByEnvironment = qEnvironmentVariableIsSet("NG_TITLETONE_DEBUG");
-// (the file can be made and removed while KWin runs, whose environment cannot be changed then)
-#define Chatty (ChattyByEnvironment || QFileInfo::exists(QStringLiteral("/tmp/ng-titletone-debug")))
+// (the file can be made and removed while KWin runs, whose environment cannot be changed then. It is
+// $XDG_RUNTIME_DIR/ng-titletone/debug: in the user's own runtime folder, as NG Launch's aids are and for the same
+// reason, not in /tmp where anyone can make it. No such folder known: an empty name, which no file has)
+QString chattyFile()
+{
+    static const QString folder = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-titletone/debug");
+}
+#define Chatty (ChattyByEnvironment || QFileInfo::exists(chattyFile()))
 const int Restless = 3; // after so many readings in a row that did not stay, the top of the window is taken as moving
 const int Still = 10; // and after so many in a row that agree (some six seconds), as still again: a film that waits a moment at the end of its loop is not still
 
