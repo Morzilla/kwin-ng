@@ -1634,11 +1634,51 @@ public:
         return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
     }
 
+    // What belongs above a pre-screen is drawn once more, over it. A pre-screen is a window of the compositor's own,
+    // and those stand above every other window, whatever is opened later: the panel's menu, opened while a program
+    // was loading, came up under the pre-screen (2026-12-15), and so did the panels when a pre-screen was dragged
+    // over them. There is no saying to KWin which layer such a window is in. So, after the screen is painted, the
+    // windows a program's window would be under are painted again where a pre-screen covers them: the panels, the
+    // menus and popups, the notifications, the windows kept above, and the window the user went to after the start.
+    void paintOver(const RenderTarget &renderTarget, const RenderViewport &viewport)
+    {
+        if (m_starts.isEmpty()) {
+            return;
+        }
+        const QList<EffectWindow *> order = effects->stackingOrder();
+        for (const Start &start : std::as_const(m_starts)) {
+            Window *screen = windowOf(start);
+            EffectWindow *shown = screen ? screen->effectWindow() : nullptr;
+            if (!shown || shown->isDeleted() || start.kind == Chosen::Discreet) {
+                continue; // (the pill of "discreet" is meant to be above everything)
+            }
+            const RectF covered = screen->frameGeometry();
+            for (EffectWindow *w : order) {
+                if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()) {
+                    continue;
+                }
+                const bool above = w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
+                    || w->isComboBox() || w->isNotification() || w->isCriticalNotification() || w->isOnScreenDisplay() || w->keepAbove()
+                    || (w->window() == workspace()->activeWindow() && elsewhere(start, nullptr));
+                if (!above) {
+                    continue;
+                }
+                const RectF both = covered.intersected(w->expandedGeometry());
+                if (both.isEmpty()) {
+                    continue;
+                }
+                WindowPaintData data;
+                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region(viewport.mapToDeviceCoordinatesAligned(both)), data);
+            }
+        }
+    }
+
     bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override
     {
         if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
             return false;
         }
+        paintOver(renderTarget, viewport);
         // (a pre-screen that is growing is painted anew at every frame, the whole screen with it: it is not where its
         // window is; done growing, it is forgotten here, and one more frame shows it as it is)
         bool grows = !m_growing.isEmpty();
