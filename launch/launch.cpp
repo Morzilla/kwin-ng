@@ -213,8 +213,11 @@ public:
         QSurfaceFormat format = requestedFormat();
         format.setAlphaBufferSize(8);
         setFormat(format);
-        // (what is behind the glass is blurred, as behind the program's window: the whole of it)
-        setProperty("kwin_blur", QVariant::fromValue(QRegion()));
+        // (what is behind the glass is blurred, as behind the program's window: the whole of it. Not behind the
+        // outline, which is there to let what is behind be seen as it is.)
+        if (kind != Chosen::Outline) {
+            setProperty("kwin_blur", QVariant::fromValue(QRegion()));
+        }
 
         const KSharedConfig::Ptr colours = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
         m_window = colours->group(QStringLiteral("Colors:Window")).readEntry("BackgroundNormal", QColor(32, 35, 38));
@@ -253,6 +256,20 @@ protected:
             QPainterPath clip;
             clip.addRoundedRect(sheetRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
             painter.setClipPath(clip);
+        }
+        if (m_kind == Chosen::Outline) {
+            // Almost nothing: the window colour so thin that what is behind shows through nearly as it is, no
+            // lights, a line round it that breathes slowly (every 2.6 s; with the style "still" it does not), and
+            // who is coming, small, in the middle. Always a bare sheet (see LaunchEffect::show()).
+            QColor sheet = m_window;
+            sheet.setAlphaF(0.18);
+            painter.fillRect(sheetRect, sheet);
+            const qreal breath = s_chosen.style == Chosen::Still ? 0.5 : 0.5 + 0.5 * std::sin(m_clock.elapsed() / 2600.0 * 2.0 * M_PI);
+            painter.setPen(QPen(faded(0.22 + 0.30 * breath), 1.5));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(sheetRect.adjusted(1.0, 1.0, -1.0, -1.0), radius - 0.5, radius - 0.5);
+            paintWho(painter, sheetRect, 40, false);
+            return;
         }
         if (m_glass.isNull() || m_glassFor != size()) {
             makeGlass();
@@ -442,7 +459,7 @@ private:
         const int icon = qBound(16, int(qMin(where.width(), where.height()) / 3), iconSize);
         QFont font = painter.font();
         font.setWeight(QFont::DemiBold);
-        if (icon >= 64) {
+        if (icon >= 64 && font.pointSizeF() > 0) {
             font.setPointSizeF(font.pointSizeF() * 1.35);
         }
         painter.setFont(font);
@@ -859,7 +876,10 @@ private:
     {
         // (a program that draws its own title bar, as its last window had no frame of the compositor's: a bare sheet)
         // (of a start that may be any of several programs nothing remembered is used: see started())
-        const bool bare = start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool();
+        // (the outline is always one: a title bar over a sheet that is nearly not there would be the only thing
+        // seen of it. As any bare sheet it has no frame to be held by, and is moved the way a window without a title
+        // bar is, with Meta and the mouse; the hand-over of a drag is the same.)
+        const bool bare = (start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool()) || start->kind == Chosen::Outline;
         auto *screen = new PreScreen(start->name, start->icon, start->shape, bare, start->kind);
         start->screen = screen;
         const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
@@ -1145,13 +1165,14 @@ private:
         // window was shown too soon, still in its first opaque look: that is what the holding is for.)
         const QPointer<Window> screenWindow(screen);
         const QString program = start->program;
-        hold(w, program, [this, w, screenWindow, finish, program](bool content, qint64 waited, int cover) {
+        const bool thin = start->kind == Chosen::Outline; // (its sheet hides far less than the glass: see PreScreen)
+        hold(w, program, [this, w, screenWindow, finish, program, thin](bool content, qint64 waited, int cover) {
             tell(QStringLiteral("%1: its window %2 after %3 ms (it hides %4/16 of the desktop): the pre-screen dissolves into it")
                      .arg(program, content ? QStringLiteral("has settled") : QStringLiteral("still shows nothing"))
                      .arg(waited)
                      .arg(cover));
             if (screenWindow) {
-                const qreal ofScreen = qBound(0.10, sheetAlpha(), 0.98);
+                const qreal ofScreen = qBound(0.10, thin ? 0.18 : sheetAlpha(), 0.98);
                 const qreal ofWindow = qBound(0.10, cover / 16.0, 1.0);
                 fade(screenWindow, screenWindow->opacity(), 0.0, s_chosen.dissolve, {}, [ofScreen, ofWindow](qreal t) {
                     // (together: from the pre-screen's glass to the window's, in a straight line)
