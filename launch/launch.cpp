@@ -71,6 +71,10 @@ namespace
 // What the settings choose (breezengrc, group Launch; Breeze NG's settings, page "Program start"). Read when the
 // effect comes, at every start of a program, and when KWin tells this effect to (reconfigureEffect).
 //   Feedback        prescreen (the pre-screen), bounce (KWin's own icon by the pointer), none
+//   Kind            what the pre-screen is: skeleton (a window with the shapes of its content), splash (a window with
+//                   the program's icon and name), outline (a nearly empty sheet with a line round it), tile (a small
+//                   card where the window will be), grow (as splash, growing from where the program was started),
+//                   discreet (no window: a small pill at the top of the screen). Anything else is skeleton.
 //   Style           what moves on the pre-screen: shimmer, pulse, build, line, wave, aurora, still (see
 //                   PreScreen::paintEvent);
 //                   Shimmer=false, the older switch, is still read as "still"
@@ -83,6 +87,8 @@ namespace
 struct Chosen {
     enum Feedback { PreScreenShown, Bounce, Nothing };
     Feedback feedback = PreScreenShown;
+    enum Kind { Skeleton, Splash, Outline, Tile, Grow, Discreet };
+    Kind kind = Skeleton;
     enum Style { Shimmer, Pulse, Build, Line, Wave, Aurora, Still };
     Style style = Shimmer;
     int delay = 150;
@@ -100,6 +106,9 @@ void readChosen()
     const KConfigGroup group = file->group(QStringLiteral("Launch"));
     const QString feedback = group.readEntry("Feedback", QStringLiteral("prescreen"));
     s_chosen.feedback = feedback == QLatin1String("bounce") ? Chosen::Bounce : feedback == QLatin1String("none") ? Chosen::Nothing : Chosen::PreScreenShown;
+    const QString kind = group.readEntry("Kind", QStringLiteral("skeleton"));
+    s_chosen.kind = kind == QLatin1String("splash") ? Chosen::Splash : kind == QLatin1String("outline") ? Chosen::Outline : kind == QLatin1String("tile") ? Chosen::Tile
+        : kind == QLatin1String("grow") ? Chosen::Grow : kind == QLatin1String("discreet") ? Chosen::Discreet : Chosen::Skeleton;
     // (Style; without it the older key Shimmer, a switch: off is "still")
     const QString style = group.readEntry("Style", group.readEntry("Shimmer", true) ? QStringLiteral("shimmer") : QStringLiteral("still"));
     s_chosen.style = style == QLatin1String("pulse") ? Chosen::Pulse : style == QLatin1String("build") ? Chosen::Build : style == QLatin1String("line") ? Chosen::Line
@@ -188,11 +197,13 @@ Shape shapeOf(const QString &program, const QStringList &categories)
 class PreScreen : public QRasterWindow
 {
 public:
-    PreScreen(const QString &name, const QIcon &icon, Shape shape, bool bare)
+    // (kind: what it is, as the settings chose when the program was started; see Chosen)
+    PreScreen(const QString &name, const QIcon &icon, Shape shape, bool bare, Chosen::Kind kind)
         : m_name(name)
         , m_icon(icon)
         , m_shape(shape)
         , m_bare(bare)
+        , m_kind(kind)
     {
         setTitle(name);
         setIcon(icon);
@@ -389,17 +400,7 @@ protected:
             shapes.addRoundedRect(rect, round, round);
         }
         if (s_chosen.style == Chosen::Line) {
-            // (a track across the sheet under the title, and on it a stretch of the accent that crosses it, growing
-            // and shrinking as it goes, every 1.4 s)
-            const QRectF track(body.left(), top - 1, body.width(), 3);
-            painter.setBrush(faded(m_dark ? 0.10 : 0.08));
-            painter.drawRoundedRect(track, 1.5, 1.5);
-            const qreal phase = (now % 1400) / 1400.0;
-            const qreal head = qMin(1.0, phase * 1.5), tail = qMax(0.0, phase * 1.5 - 0.5);
-            QColor accent = m_highlight;
-            accent.setAlphaF(0.90);
-            painter.setBrush(accent);
-            painter.drawRoundedRect(QRectF(track.left() + track.width() * tail, track.top(), track.width() * (head - tail), track.height()), 1.5, 1.5);
+            runLine(painter, QRectF(body.left(), top - 1, body.width(), 3));
         }
         if (s_chosen.style != Chosen::Shimmer) {
             return;
@@ -415,6 +416,30 @@ protected:
     }
 
 private:
+    // the colour things are drawn in on the sheet, as see-through as said
+    QColor inked(qreal alpha) const
+    {
+        QColor c = m_dark ? QColor(255, 255, 255) : QColor(30, 42, 66);
+        c.setAlphaF(alpha);
+        return c;
+    }
+
+    // a track, and on it a stretch of the accent that crosses it, growing and shrinking as it goes, every 1.4 s (the
+    // Style "line", across the sheet under the title; some kinds have one of their own)
+    void runLine(QPainter &painter, const QRectF &track)
+    {
+        const qreal round = track.height() / 2;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(inked(m_dark ? 0.10 : 0.08));
+        painter.drawRoundedRect(track, round, round);
+        const qreal phase = (m_clock.elapsed() % 1400) / 1400.0;
+        const qreal head = qMin(1.0, phase * 1.5), tail = qMax(0.0, phase * 1.5 - 0.5);
+        QColor accent = m_highlight;
+        accent.setAlphaF(0.90);
+        painter.setBrush(accent);
+        painter.drawRoundedRect(QRectF(track.left() + track.width() * tail, track.top(), track.width() * (head - tail), track.height()), round, round);
+    }
+
     // The sheet of a Breeze NG Aurora window, with the look's own settings (breezengrc [Common]): the window colour as
     // see-through as the windows are, the lights of the accent in its corners, the grain. Another look, or no Breeze
     // NG: none (a plain sheet is drawn). Made at half the size and stretched: the lights are soft, and every pixel of
@@ -478,6 +503,7 @@ private:
     QIcon m_icon;
     Shape m_shape;
     bool m_bare;
+    Chosen::Kind m_kind;
     QColor m_window, m_text, m_highlight;
     bool m_dark = true;
     QImage m_glass;
@@ -590,6 +616,8 @@ private:
         QPointer<Window> window; // the program's window this start is for: the first that came, and only that one
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
+        Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
+        QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
         bool serialKnown = false;
         quint32 serial = 0; // the compositor's count of events at that moment: what the user did after it has a later one
     };
@@ -640,6 +668,8 @@ private:
         start.icon = icon;
         start.shape = shapeOf(program, categories);
         start.since.start();
+        start.kind = s_chosen.kind;
+        start.from = effects->cursorPos();
         if (waylandServer() && waylandServer()->display()) {
             start.serial = waylandServer()->display()->serial();
             start.serialKnown = true;
@@ -783,7 +813,7 @@ private:
         // (a program that draws its own title bar, as its last window had no frame of the compositor's: a bare sheet)
         // (of a start that may be any of several programs nothing remembered is used: see started())
         const bool bare = start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool();
-        auto *screen = new PreScreen(start->name, start->icon, start->shape, bare);
+        auto *screen = new PreScreen(start->name, start->icon, start->shape, bare, start->kind);
         start->screen = screen;
         const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
         screen->resize(known.isValid() ? known.size() : QSize(900, 600));

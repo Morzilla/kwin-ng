@@ -52,12 +52,27 @@ it):
 | Key | Values | Default | |
 |---|---|---|---|
 | `Feedback` | `prescreen`, `bounce`, `none` | `prescreen` | the pre-screen, KWin's bouncing icon, or nothing |
-| `Shimmer` | bool | `true` | the light that runs over the pre-screen |
+| `Kind` | `skeleton`, `splash`, `outline`, `tile`, `grow`, `discreet` | `skeleton` | what the pre-screen is, see below |
+| `Style` | `shimmer`, `pulse`, `build`, `line`, `wave`, `aurora`, `still` | `shimmer` | what moves on it while the program loads |
+| `Shimmer` | bool | `true` | the older switch, read when there is no `Style`: `false` is `still` |
 | `Delay` | ms | `150` | a program quicker than this gets no pre-screen |
 | `Dissolve` | `instant`, `quick`, `soft` | `quick` | how the pre-screen gives way to the window |
 | `RememberPlaces` | bool | `true` | the pre-screen comes where the window last was |
 | `WaitForContent` | bool | `true` | the window is held back until it has drawn something |
 | `Exclude` | list of desktop file names | empty | programs without a pre-screen |
+
+The kinds:
+
+- `skeleton` — a window with the shapes of the program's content.
+- `splash` — the same window, with the program's icon and name in the middle and three dots that light up in turn.
+- `outline` — a nearly empty sheet without a title bar: a line round it, the icon and the name.
+- `tile` — a small card where the window is going to be; the window comes at its own place and size.
+- `grow` — as `splash`, growing out of the point where the program was started.
+- `discreet` — no window: a small pill at the top of the screen says what is opening, and the program's window
+  comes by itself, as without NG Launch.
+
+The styles `shimmer`, `pulse`, `build` and `wave` move the shapes of the skeleton; `line`, `aurora` and `still`
+apply to the other kinds too.
 
 What it learns about each program (place, size, whether its window is opaque, how long it takes) is kept in
 `~/.config/ng-launch/places.conf`.
