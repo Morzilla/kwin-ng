@@ -1653,6 +1653,9 @@ public:
                 return true;
             }
         }
+        if (chatty() && QFileInfo::exists(aid(QStringLiteral("film-active")))) {
+            return true;
+        }
         return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty();
     }
 
@@ -1755,6 +1758,18 @@ public:
         }
         if (grows) {
             effects->addRepaintFull();
+        }
+        // (a debugging aid: a file "film-active" beside the folder "film" starts a film of the top of the window that
+        // is the active one now, to see a title bar and a body change when the focus goes and comes back)
+        if (!m_film.running && chatty() && QFileInfo::exists(aid(QStringLiteral("film-active"))) && QFileInfo(aid(QStringLiteral("film"))).isDir()) {
+            QFile::remove(aid(QStringLiteral("film-active")));
+            if (Window *active = workspace()->activeWindow()) {
+                const RectF frame = active->frameGeometry();
+                m_film.running = true;
+                m_film.frames.clear();
+                m_film.area = RectF(frame.x() - 10, frame.y() - 10, frame.width() + 20, 190);
+                m_film.since.start();
+            }
         }
         if (m_film.running) {
             const Rect device = viewport.mapToDeviceCoordinatesAligned(m_film.area);
