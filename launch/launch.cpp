@@ -739,15 +739,47 @@ private:
 
     // ---- whose start
 
+    // the name a program is remembered under: its own, or the same name in another case when that is what is there
+    QString asRemembered(const QString &program) const
+    {
+        if (program.isEmpty() || m_places.contains(program)) {
+            return program;
+        }
+        const QStringList known = m_places.childKeys();
+        for (const QString &key : known) {
+            if (key.compare(program, Qt::CaseInsensitive) == 0) {
+                return key;
+            }
+        }
+        return program;
+    }
+
     // the programs an icon stands for: the installed programs that name it (which of them is starting: see started())
     static KService::List programsOf(const QIcon &icon)
     {
         KService::List found;
         const QString name = icon.name();
+        const KService::List all = KService::allServices();
         if (name.isEmpty()) {
+            // An icon that is a picture file, not a name of the theme (Slack: Icon=/usr/share/pixmaps/slack.png):
+            // the compositor hands the picture over and nothing says which file it was. Such a start had no
+            // pre-screen at all, 2026-12-15. The few programs whose icon is a file are looked at: the one whose
+            // picture is this picture.
+            const QImage wanted = icon.pixmap(QSize(32, 32)).toImage().convertToFormat(QImage::Format_ARGB32);
+            if (wanted.isNull()) {
+                return found;
+            }
+            for (const KService::Ptr &service : all) {
+                if (service->noDisplay() || !service->icon().startsWith(QLatin1Char('/'))) {
+                    continue;
+                }
+                const QImage theirs = QIcon(service->icon()).pixmap(QSize(32, 32)).toImage().convertToFormat(QImage::Format_ARGB32);
+                if (!theirs.isNull() && theirs == wanted) {
+                    found.append(service);
+                }
+            }
             return found;
         }
-        const KService::List all = KService::allServices();
         for (const KService::Ptr &service : all) {
             if (service->icon() == name && !service->noDisplay()) {
                 found.append(service);
@@ -778,7 +810,10 @@ private:
         end(token, QString());
         Start start;
         start.token = token;
-        start.program = program;
+        // (by the name its windows give, when one of them was seen before: a program is remembered under that name,
+        // and it is not always spelt as its desktop file. Slack's file is "slack" and its windows say "Slack": its
+        // start found no place and no habits of its own, 2026-12-15)
+        start.program = asRemembered(program);
         start.name = name.isEmpty() ? program : name;
         start.icon = icon;
         start.shape = shapeOf(program, categories);
