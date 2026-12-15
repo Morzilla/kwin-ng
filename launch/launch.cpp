@@ -643,6 +643,29 @@ public:
         connect(effects, &EffectsHandler::windowAdded, this, &LaunchEffect::arrived);
         connect(effects, &EffectsHandler::windowClosed, this, [this](EffectWindow *w) {
             remember(w);
+            // The window a start was waiting on is gone before the pre-screen went (closed while it was held back:
+            // a splash, a program that gave up). The start is open to the program's next window again; if the
+            // start was told over already nothing else would end it, and the pre-screen stayed up for the fifteen
+            // seconds of the longest wait (found going over the order of events, 2026-12-15): it is given the time
+            // a start told over without a window is given.
+            for (Start &start : m_starts) {
+                if (start.windowCame && w->window() && start.window == w->window()) {
+                    start.windowCame = false;
+                    start.window = nullptr;
+                    start.waiting = nullptr;
+                    tell(QStringLiteral("%1: its window closed before the pre-screen went").arg(start.program));
+                    const QString token = start.token;
+                    QTimer::singleShot(AfterOver, this, [this, token] {
+                        for (const Start &known : std::as_const(m_starts)) {
+                            if (known.token == token && !known.windowCame) {
+                                end(token, QStringLiteral("its window closed and no other came"));
+                                return;
+                            }
+                        }
+                    });
+                    break;
+                }
+            }
         });
         // (which window became the active one, and when: see elsewhere())
         connect(workspace(), &Workspace::windowActivated, this, [this](Window *window) {
@@ -651,6 +674,7 @@ public:
                 QElapsedTimer now;
                 now.start();
                 m_activatedAt = now.msecsSinceReference();
+                cameForward(window);
             }
             // (a debugging aid, with the file "focus" beside "debug": when the active window changes, and when each
             // window is next damaged, by the system's monotonic clock, to set against what the programs log)
@@ -773,6 +797,7 @@ private:
         QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
         bool serialKnown = false;
         quint32 serial = 0; // the compositor's count of events at that moment: what the user did after it has a later one
+        QList<QPointer<Window>> before; // the program's windows that were open when the start began (see cameForward())
     };
 
     // ---- whose start
@@ -866,6 +891,40 @@ private:
         return &m_starts.last();
     }
 
+    // A program that was open already, and keeps to one window: its start opens nothing, the window it has comes
+    // forward. Nothing told this effect so: the pre-screen came up beside the window, or over it, and stayed until
+    // the start was told over and two and a half seconds more (seen 2026-12-15, Discover started again while open).
+    // The windows a program has when its start begins are kept; when one of them is made the active one, or is the
+    // active one when the start is told over, and no new window has come, the start was for that window: it ends.
+    void keepBefore(Start *start)
+    {
+        const QList<EffectWindow *> all = effects->stackingOrder();
+        for (EffectWindow *w : all) {
+            Window *window = w->window();
+            if (!window || w->isDeleted() || window->isInternal() || !w->isNormalWindow()) {
+                continue;
+            }
+            const QString theirs = window->desktopFileName();
+            if (!theirs.isEmpty() && (start->program.compare(theirs, Qt::CaseInsensitive) == 0 || start->alike.contains(theirs, Qt::CaseInsensitive))) {
+                start->before.append(window);
+            }
+        }
+    }
+    bool cameForward(Window *active)
+    {
+        if (!active) {
+            return false;
+        }
+        for (const Start &start : std::as_const(m_starts)) {
+            if (!start.windowCame && start.before.contains(QPointer<Window>(active))) {
+                tell(QStringLiteral("%1: it was open already, its window came forward").arg(start.program));
+                end(start.token, QStringLiteral("the start was for a window that was there"));
+                return true; // (the list has changed: one at a time)
+            }
+        }
+        return false;
+    }
+
     void started(const QString &token, const QIcon &icon)
     {
         // (the settings as they are now: KWin's general "read your settings again" does not reach the effects, only
@@ -930,6 +989,7 @@ private:
         Start *start = begin(token, program, icon, service->name(), sure ? service->categories() : QStringList());
         start->alike = alike;
         start->sure = sure;
+        keepBefore(start);
         if (!sure) {
             start->name = sameName ? service->name() : QString();
             start->shape = Shape::Generic;
@@ -940,7 +1000,13 @@ private:
         // second longer than the program took: it shows only if this start is slower than the last, the first after
         // a login for one.
         const int took = sure ? m_places.value(QStringLiteral("Took/") + program, -1).toInt() : -1;
-        const int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
+        int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
+        if (!start->before.isEmpty()) {
+            // (the program is running: a new window of it comes at once, or none does and the one it has comes
+            // forward; the pre-screen is for the case that neither has happened in a while. Shown at its usual
+            // moment it flashed for half a second over a Discover that was open, 2026-12-15)
+            wait = qMax(wait, 600);
+        }
         QTimer::singleShot(wait, this, [this, token] {
             tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
             for (Start &start : m_starts) {
@@ -956,13 +1022,21 @@ private:
 
     void over(const QString &token)
     {
+        for (const Start &start : std::as_const(m_starts)) {
+            if (start.token == token && !start.windowCame && cameForward(workspace()->activeWindow())) {
+                return; // (its window was open and is the one in front: nothing more is coming)
+            }
+        }
         for (Start &start : m_starts) {
             if (start.token == token) {
                 start.over = true;
             }
             if (start.token == token && !start.windowCame) {
                 tell(QStringLiteral("%1: the start is told over, no window yet").arg(start.program));
-                QTimer::singleShot(AfterOver, this, [this, token] {
+                // (a program that had a window open: told over with no new one, the start was most likely for that
+                // window, which comes forward when the compositor lets it; not the two and a half seconds of a
+                // program that is still loading)
+                QTimer::singleShot(start.before.isEmpty() ? AfterOver : 200, this, [this, token] {
                     end(token, QStringLiteral("the start was over and no window came"));
                 });
             }
