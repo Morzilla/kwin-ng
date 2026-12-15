@@ -52,12 +52,27 @@ it):
 | Key | Values | Default | |
 |---|---|---|---|
 | `Feedback` | `prescreen`, `bounce`, `none` | `prescreen` | the pre-screen, KWin's bouncing icon, or nothing |
-| `Shimmer` | bool | `true` | the light that runs over the pre-screen |
+| `Kind` | `skeleton`, `splash`, `outline`, `tile`, `grow`, `discreet` | `skeleton` | what the pre-screen is, see below |
+| `Style` | `shimmer`, `pulse`, `build`, `line`, `wave`, `aurora`, `still` | `shimmer` | what moves on it while the program loads |
+| `Shimmer` | bool | `true` | the older switch, read when there is no `Style`: `false` is `still` |
 | `Delay` | ms | `150` | a program quicker than this gets no pre-screen |
 | `Dissolve` | `instant`, `quick`, `soft` | `quick` | how the pre-screen gives way to the window |
 | `RememberPlaces` | bool | `true` | the pre-screen comes where the window last was |
 | `WaitForContent` | bool | `true` | the window is held back until it has drawn something |
 | `Exclude` | list of desktop file names | empty | programs without a pre-screen |
+
+The kinds:
+
+- `skeleton` — a window with the shapes of the program's content.
+- `splash` — the same window, with the program's icon and name in the middle and three dots that light up in turn.
+- `outline` — a nearly empty sheet without a title bar: a line round it, the icon and the name.
+- `tile` — a small card where the window is going to be; the window comes at its own place and size.
+- `grow` — as `splash`, growing out of the point where the program was started.
+- `discreet` — no window: a small pill at the top of the screen says what is opening, and the program's window
+  comes by itself, as without NG Launch.
+
+The styles `shimmer`, `pulse`, `build` and `wave` move the shapes of the skeleton; `line`, `aurora` and `still`
+apply to the other kinds too.
 
 What it learns about each program (place, size, whether its window is opaque, how long it takes) is kept in
 `~/.config/ng-launch/places.conf`.
@@ -66,8 +81,21 @@ NG Title Tone has one switch, `TitleTone` in group `Common` of the same file.
 
 ## When something is wrong
 
-`touch /tmp/ng-launch-debug` (or `/tmp/ng-titletone-debug`) makes the effect tell what it does in the journal
-(`journalctl --user -f | grep ng_`); remove the file to stop. Please open an issue with those lines.
+A file `debug` in the folder `ng-launch` (or `ng-titletone`) of your runtime folder makes the effect tell what it
+does in the journal:
+
+```sh
+mkdir -p "$XDG_RUNTIME_DIR/ng-launch" && touch "$XDG_RUNTIME_DIR/ng-launch/debug"
+journalctl --user -f | grep ng_
+```
+
+Remove the file to stop. Please open an issue with those lines. (Starting KWin with `NG_LAUNCH_DEBUG=1` or
+`NG_TITLETONE_DEBUG=1` in its environment does the same.)
+
+Two more aids of NG Launch, for looking at what was on the screen: a folder `looks` beside `debug` (and `debug`
+there too) keeps a picture of each starting window every time it is looked at, a folder `film` keeps the top of
+the pre-screen's place frame by frame for four seconds. They are pictures of your windows: look at them before
+you attach any. The runtime folder is yours alone and is emptied when you log out.
 
 ## Licence
 

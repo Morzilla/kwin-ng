@@ -9,10 +9,11 @@
 // same moment: to the eye the window was there from the start and then filled in.
 //
 // What a start is and whose it is: KWin tells its effects the start's token and the program's icon (startupAdded), not
-// its name; the program is found from the icon among the installed ones.
+// its name; the program is found from the icon among the installed ones. Several programs can name one icon: see
+// started() for what is done then.
 // The places are kept in the same file as the first NG Launch's (~/.config/ng-launch/places.conf).
 //
-// NG_LAUNCH_DEBUG=1 (or a file /tmp/ng-launch-debug) tells what it does; NG_LAUNCH_TRIAL=program opens that
+// NG_LAUNCH_DEBUG=1 (or a file $XDG_RUNTIME_DIR/ng-launch/debug) tells what it does; NG_LAUNCH_TRIAL=program opens that
 // program's pre-screen for a few seconds a moment after the effect is loaded.
 
 #include <effect/effect.h>
@@ -23,6 +24,7 @@
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
 #include <options.h>
+#include <wayland/display.h>
 #include <wayland_server.h>
 #include <window.h>
 #include <workspace.h>
@@ -42,6 +44,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QLinearGradient>
+#include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -49,6 +52,7 @@
 #include <QRasterWindow>
 #include <QSet>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVariantAnimation>
@@ -68,21 +72,32 @@ namespace
 // What the settings choose (breezengrc, group Launch; Breeze NG's settings, page "Program start"). Read when the
 // effect comes, at every start of a program, and when KWin tells this effect to (reconfigureEffect).
 //   Feedback        prescreen (the pre-screen), bounce (KWin's own icon by the pointer), none
-//   Shimmer         the light running over the pre-screen's shapes
+//   Kind            what the pre-screen is: skeleton (a window with the shapes of its content), splash (a window with
+//                   the program's icon and name), outline (a nearly empty sheet with a line round it), tile (a small
+//                   card where the window will be), grow (as splash, growing from where the program was started),
+//                   discreet (no window: a small pill at the top of the screen). Anything else is skeleton.
+//   Style           what moves on the pre-screen: shimmer, pulse, build, line, wave, aurora, still (see
+//                   PreScreen::paintEvent);
+//                   Shimmer=false, the older switch, is still read as "still"
 //   Delay           ms before the pre-screen shows (a program quicker than that has none); NG_LAUNCH_DELAY wins
 //   Dissolve        instant, quick, soft: how the pre-screen gives way to the window
 //   RememberPlaces  the pre-screen comes where the program's window last was, and as large
 //   WaitForContent  the window is held back until it has drawn something
 //   Exclude         programs (desktop file names) that get no pre-screen
+// and, from the look's own group (Common): whether the look is Aurora, whose windows are glass (see paintScreen)
 struct Chosen {
     enum Feedback { PreScreenShown, Bounce, Nothing };
     Feedback feedback = PreScreenShown;
-    bool shimmer = true;
+    enum Kind { Skeleton, Splash, Outline, Tile, Grow, Discreet };
+    Kind kind = Skeleton;
+    enum Style { Shimmer, Pulse, Build, Line, Wave, Aurora, Still };
+    Style style = Shimmer;
     int delay = 150;
     int dissolve = 180;
     bool remember = true;
     bool wait = true;
     QStringList exclude;
+    bool glass = false;
 };
 Chosen s_chosen;
 void readChosen()
@@ -92,24 +107,47 @@ void readChosen()
     const KConfigGroup group = file->group(QStringLiteral("Launch"));
     const QString feedback = group.readEntry("Feedback", QStringLiteral("prescreen"));
     s_chosen.feedback = feedback == QLatin1String("bounce") ? Chosen::Bounce : feedback == QLatin1String("none") ? Chosen::Nothing : Chosen::PreScreenShown;
-    s_chosen.shimmer = group.readEntry("Shimmer", true);
+    const QString kind = group.readEntry("Kind", QStringLiteral("skeleton"));
+    s_chosen.kind = kind == QLatin1String("splash") ? Chosen::Splash : kind == QLatin1String("outline") ? Chosen::Outline : kind == QLatin1String("tile") ? Chosen::Tile
+        : kind == QLatin1String("grow") ? Chosen::Grow : kind == QLatin1String("discreet") ? Chosen::Discreet : Chosen::Skeleton;
+    // (Style; without it the older key Shimmer, a switch: off is "still")
+    const QString style = group.readEntry("Style", group.readEntry("Shimmer", true) ? QStringLiteral("shimmer") : QStringLiteral("still"));
+    s_chosen.style = style == QLatin1String("pulse") ? Chosen::Pulse : style == QLatin1String("build") ? Chosen::Build : style == QLatin1String("line") ? Chosen::Line
+        : style == QLatin1String("wave") ? Chosen::Wave : style == QLatin1String("aurora") ? Chosen::Aurora
+        : style == QLatin1String("still") ? Chosen::Still : Chosen::Shimmer;
     s_chosen.delay = qEnvironmentVariableIsSet("NG_LAUNCH_DELAY") ? qEnvironmentVariableIntValue("NG_LAUNCH_DELAY") : qBound(0, group.readEntry("Delay", 150), 2000);
     const QString dissolve = group.readEntry("Dissolve", QStringLiteral("quick"));
     s_chosen.dissolve = dissolve == QLatin1String("instant") ? 1 : dissolve == QLatin1String("soft") ? 320 : 180;
     s_chosen.remember = group.readEntry("RememberPlaces", true);
     s_chosen.wait = group.readEntry("WaitForContent", true);
     s_chosen.exclude = group.readEntry("Exclude", QStringList());
+    s_chosen.glass = file->group(QStringLiteral("Common")).readEntry("Variant", QString()) == QLatin1String("Aurora");
 }
 const int Longest = 15000; // ms a pre-screen is up at most, however the start goes
 const int OpaqueWait = 300; // ms a wholly opaque window is given to turn into the look's glass (see paintScreen)
 const int Settled = 80; // ms a held window's look has to stay the same before it is shown (a program known to be opaque: not waited for)
 const int HoldLongest = 1500; // ms a program's window is held back at most, waiting for it to show something
+const int GrowTime = 260; // ms a pre-screen of the kind "grow" takes to come out of the point where the program was started
 const int AfterOver = 2500; // ms a pre-screen stays after a start that was told over without a window
+
+// The debugging aids are switched on by hand, with a file or a folder made in $XDG_RUNTIME_DIR/ng-launch (they can be
+// made and removed while KWin runs, whose environment cannot be changed then):
+//   debug  a file: the effect tells what it does (as NG_LAUNCH_DEBUG does)
+//   looks  a folder, with "debug": what each held window showed, as pictures (see look())
+//   film   a folder: the top of the pre-screen's place on the screen, frame by frame (see show())
+// They were in /tmp, where any user of the machine can make them: the pictures of this user's windows were then
+// written to a folder of somebody else's making (review of 2026-12-15). The runtime folder is the user's alone.
+// (no such folder known: an empty name, which no file has, and the aids are off)
+QString aid(const QString &name)
+{
+    static const QString folder = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-launch/") + name;
+}
 
 bool chatty()
 {
     static const bool byEnvironment = qEnvironmentVariableIsSet("NG_LAUNCH_DEBUG");
-    return byEnvironment || QFileInfo::exists(QStringLiteral("/tmp/ng-launch-debug"));
+    return byEnvironment || QFileInfo::exists(aid(QStringLiteral("debug")));
 }
 
 void tell(const QString &text)
@@ -161,22 +199,39 @@ Shape shapeOf(const QString &program, const QStringList &categories)
 class PreScreen : public QRasterWindow
 {
 public:
-    PreScreen(const QString &name, const QIcon &icon, Shape shape, bool bare)
+    // (kind: what it is, as the settings chose when the program was started; see Chosen)
+    PreScreen(const QString &name, const QIcon &icon, Shape shape, bool bare, Chosen::Kind kind)
         : m_name(name)
         , m_icon(icon)
         , m_shape(shape)
         , m_bare(bare)
+        , m_kind(kind)
     {
         setTitle(name);
         setIcon(icon);
         setFlags(bare ? (Qt::Window | Qt::FramelessWindowHint)
                       : (Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint));
-        setMinimumSize(QSize(240, 160));
+        setMinimumSize(kind == Chosen::Tile ? QSize(120, 90) : kind == Chosen::Discreet ? QSize(60, 24) : QSize(240, 160));
+        if (kind == Chosen::Discreet) {
+            // The pill is not a window to work with: it takes no focus, is in no task bar, stays over the windows
+            // and lets the clicks through. It is made as a tool tip is. The compositor's own windows of that kind
+            // are neither placed nor moved by it, have no frame and are not given the focus (so the headers and
+            // KWin's own tool tips say; what the task bar and the stacking make of one is asked for by name as
+            // well, in LaunchEffect::showPill()).
+            setFlags(Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput);
+            const bool italian = QLocale().language() == QLocale::Italian;
+            m_label = name.isEmpty() ? (italian ? QStringLiteral("Apro…") : QStringLiteral("Opening…"))
+                                     : (italian ? QStringLiteral("Apro %1…") : QStringLiteral("Opening %1…")).arg(name);
+        }
         QSurfaceFormat format = requestedFormat();
         format.setAlphaBufferSize(8);
         setFormat(format);
-        // (what is behind the glass is blurred, as behind the program's window: the whole of it)
-        setProperty("kwin_blur", QVariant::fromValue(QRegion()));
+        // (what is behind the glass is blurred, as behind the program's window: the whole of it. Not behind the
+        // outline, which is there to let what is behind be seen as it is.)
+        // (nor behind the pill: the blur is of the whole rectangle, and would show its corners round the pill)
+        if (kind != Chosen::Outline && kind != Chosen::Discreet) {
+            setProperty("kwin_blur", QVariant::fromValue(QRegion()));
+        }
 
         const KSharedConfig::Ptr colours = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
         m_window = colours->group(QStringLiteral("Colors:Window")).readEntry("BackgroundNormal", QColor(32, 35, 38));
@@ -189,9 +244,16 @@ public:
         QObject::connect(&m_sweep, &QTimer::timeout, this, [this] {
             update();
         });
-        if (s_chosen.shimmer) { // (without it the pre-screen is a still picture)
+        if (s_chosen.style != Chosen::Still) { // (a still picture needs no clock)
             m_sweep.start();
         }
+    }
+
+    // how large the pill of the kind "discreet" is: the icon, what it says, and no wider than 420
+    QSize pillSize() const
+    {
+        const QFontMetricsF metrics(QGuiApplication::font());
+        return QSize(qMin(420, 36 + int(std::ceil(metrics.horizontalAdvance(m_label))) + 16), 34);
     }
 
 protected:
@@ -210,11 +272,41 @@ protected:
             return c;
         };
         const qreal radius = 14.0;
+        if (m_kind == Chosen::Discreet) {
+            // (the pill: the window colour nearly whole, round at both ends, the icon, "Opening …", and under the
+            // words a line of the accent that runs as the style "line" does; with "still" it is drawn once)
+            const QRectF pill = sheetRect.adjusted(0.5, 0.5, -0.5, -0.5);
+            QColor sheet = m_window;
+            sheet.setAlphaF(0.94);
+            painter.setPen(QPen(faded(m_dark ? 0.16 : 0.12), 1));
+            painter.setBrush(sheet);
+            painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2);
+            m_icon.paint(&painter, QRect(12, (height() - 16) / 2, 16, 16));
+            const QRectF words(36, 0, width() - 36 - 16, height() - 4);
+            painter.setPen(m_text);
+            painter.drawText(words, Qt::AlignLeft | Qt::AlignVCenter, QFontMetricsF(painter.font()).elidedText(m_label, Qt::ElideRight, words.width() + 1));
+            runLine(painter, QRectF(words.left(), height() - 8, words.width(), 2));
+            return;
+        }
         if (m_bare) {
             // (a sheet with no frame round it: its own round corners and hairline)
             QPainterPath clip;
             clip.addRoundedRect(sheetRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
             painter.setClipPath(clip);
+        }
+        if (m_kind == Chosen::Outline) {
+            // Almost nothing: the window colour so thin that what is behind shows through nearly as it is, no
+            // lights, a line round it that breathes slowly (every 2.6 s; with the style "still" it does not), and
+            // who is coming, small, in the middle. Always a bare sheet (see LaunchEffect::show()).
+            QColor sheet = m_window;
+            sheet.setAlphaF(0.18);
+            painter.fillRect(sheetRect, sheet);
+            const qreal breath = s_chosen.style == Chosen::Still ? 0.5 : 0.5 + 0.5 * std::sin(m_clock.elapsed() / 2600.0 * 2.0 * M_PI);
+            painter.setPen(QPen(faded(0.22 + 0.30 * breath), 1.5));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(sheetRect.adjusted(1.0, 1.0, -1.0, -1.0), radius - 0.5, radius - 0.5);
+            paintWho(painter, sheetRect, 40, false);
+            return;
         }
         if (m_glass.isNull() || m_glassFor != size()) {
             makeGlass();
@@ -225,12 +317,30 @@ protected:
             painter.fillRect(sheetRect, sheet);
         } else {
             painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            painter.drawImage(sheetRect, m_glass, QRectF(m_glass.rect()));
+            if (s_chosen.style == Chosen::Aurora) {
+                // (the picture of the glass a little larger than the sheet, moved round slowly: its lights drift in
+                // the corners. A turn takes fourteen seconds; the picture is never made again for it)
+                const qreal turn = m_clock.elapsed() / 14000.0 * 2.0 * M_PI;
+                const qreal grow = 0.07 + 0.03 * std::sin(turn * 0.5);
+                QRectF moved = sheetRect.adjusted(-sheetRect.width() * grow, -sheetRect.height() * grow, sheetRect.width() * grow, sheetRect.height() * grow);
+                moved.translate(sheetRect.width() * 0.05 * std::sin(turn), sheetRect.height() * 0.04 * std::cos(turn));
+                painter.drawImage(moved, m_glass, QRectF(m_glass.rect()));
+            } else {
+                painter.drawImage(sheetRect, m_glass, QRectF(m_glass.rect()));
+            }
         }
         if (m_bare) {
             painter.setPen(QPen(faded(m_dark ? 0.14 : 0.10), 1));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(sheetRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        }
+
+        if (m_kind == Chosen::Tile) {
+            // (a card, not a window: who is coming, and under it a line of the accent that runs as the style "line"
+            // does, whatever the style; with "still" it is drawn once and stays)
+            paintWho(painter, QRectF(0, 0, width(), height() - 26), 48, false);
+            runLine(painter, QRectF(24, height() - 26, width() - 48, 3));
+            return;
         }
 
         // a bare sheet has a title row of its own: the program's icon and name, three dots for the buttons
@@ -249,6 +359,16 @@ protected:
                 painter.drawEllipse(QRectF(width() - 26 - i * 20, (titleHeight - 12) / 2.0, 12, 12));
             }
             top = titleHeight;
+        }
+
+        if (m_kind == Chosen::Splash || m_kind == Chosen::Grow) {
+            // (no shapes: who is coming, in the middle of what the title leaves. Of the styles the line runs here as
+            // on the skeleton, and the lights of the glass drift, above; the others move shapes, and there are none)
+            if (s_chosen.style == Chosen::Line) {
+                runLine(painter, QRectF(10, top - 1, width() - 20, 3));
+            }
+            paintWho(painter, QRectF(0, top, width(), height() - top), 96, true);
+            return;
         }
 
         // the shapes of the window's content
@@ -313,18 +433,51 @@ protected:
             blocks.append({QRectF(body.left(), body.top() + 36 + gap, body.width(), body.height() - 36 - gap), 10});
             break;
         }
+        // The shapes, and what moves while the program loads (the settings' Style):
+        //   shimmer  a light runs over the shapes, left to right, every 1.3 s
+        //   pulse    the shapes breathe, lighter and fainter, every 1.8 s
+        //   build    the shapes come one after the other, each rising a little into its place, then breathe faintly
+        //   line     the shapes are still; a line of the accent runs under the title, as a progress bar with no end
+        //   wave     the shapes light up in turn, one after the other, round and round
+        //   aurora   the shapes are still; the lights of the glass drift slowly (see where the glass is drawn)
+        //   still    nothing moves
+        const qreal base = m_dark ? 0.09 : 0.07;
+        const qint64 now = m_clock.elapsed();
         painter.setPen(Qt::NoPen);
-        painter.setBrush(faded(m_dark ? 0.09 : 0.07));
         QPainterPath shapes;
-        for (const auto &block : std::as_const(blocks)) {
-            painter.drawRoundedRect(block.first, block.second, block.second);
-            shapes.addRoundedRect(block.first, block.second, block.second);
+        for (int i = 0; i < blocks.size(); ++i) {
+            QRectF rect = blocks.at(i).first;
+            const qreal round = blocks.at(i).second;
+            qreal alpha = base;
+            if (s_chosen.style == Chosen::Pulse) {
+                alpha = base * (0.70 + 0.45 * (0.5 + 0.5 * std::sin(now / 1800.0 * 2.0 * M_PI)));
+            } else if (s_chosen.style == Chosen::Build) {
+                // (all of them within 0.9 s, however many there are; each takes a quarter of a second to come)
+                const qreal step = qMin(70.0, 900.0 / qMax(1, int(blocks.size())));
+                const qreal t = qBound(0.0, (now - i * step) / 240.0, 1.0);
+                const qreal eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                const qreal built = blocks.size() * step + 240.0;
+                alpha = base * eased * (now > built ? 0.88 + 0.24 * (0.5 + 0.5 * std::sin((now - built) / 2200.0 * 2.0 * M_PI - M_PI / 2.0)) : 1.0);
+                rect.translate(0, (1.0 - eased) * 8.0);
+            } else if (s_chosen.style == Chosen::Wave) {
+                // (each shape a tenth of a second after the one before; lit for half of a turn of 1.8 s)
+                const qreal t = ((now + 1800 * 16 - i * 110) % 1800) / 1800.0;
+                alpha = base * (1.0 + 1.3 * (t < 0.5 ? std::sin(t / 0.5 * M_PI) : 0.0));
+            }
+            if (alpha <= 0.001) {
+                continue;
+            }
+            painter.setBrush(faded(alpha));
+            painter.drawRoundedRect(rect, round, round);
+            shapes.addRoundedRect(rect, round, round);
         }
-        if (!s_chosen.shimmer) {
+        if (s_chosen.style == Chosen::Line) {
+            runLine(painter, QRectF(body.left(), top - 1, body.width(), 3));
+        }
+        if (s_chosen.style != Chosen::Shimmer) {
             return;
         }
-        // a light running over the shapes, left to right, every 1.3 s
-        const qreal phase = (m_clock.elapsed() % 1300) / 1300.0;
+        const qreal phase = (now % 1300) / 1300.0;
         const qreal band = width() * 0.45, x = -band + phase * (width() + band);
         QLinearGradient light(x, 0, x + band, 0);
         light.setColorAt(0.0, faded(0.0));
@@ -335,6 +488,67 @@ protected:
     }
 
 private:
+    // the colour things are drawn in on the sheet, as see-through as said
+    QColor inked(qreal alpha) const
+    {
+        QColor c = m_dark ? QColor(255, 255, 255) : QColor(30, 42, 66);
+        c.setAlphaF(alpha);
+        return c;
+    }
+
+    // Who is coming: the program's icon, its name under it, in the middle of a rectangle. With dots: three of them
+    // under the name that light up in turn, every 1.2 s (not with the style "still": nothing moves then).
+    // (the icon as large as said where there is room: on a small sheet a third of its shorter side)
+    void paintWho(QPainter &painter, const QRectF &where, int iconSize, bool dots)
+    {
+        const int icon = qBound(16, int(qMin(where.width(), where.height()) / 3), iconSize);
+        QFont font = painter.font();
+        font.setWeight(QFont::DemiBold);
+        if (icon >= 64 && font.pointSizeF() > 0) {
+            font.setPointSizeF(font.pointSizeF() * 1.35);
+        }
+        painter.setFont(font);
+        const QFontMetricsF metrics(font);
+        const qreal gap = icon >= 64 ? 16 : 8, dotsHeight = dots ? 26 : 0;
+        const qreal nameHeight = m_name.isEmpty() ? 0 : metrics.height();
+        qreal y = where.center().y() - (icon + gap + nameHeight + dotsHeight) / 2;
+        m_icon.paint(&painter, QRect(qRound(where.center().x() - icon / 2.0), qRound(y), icon, icon));
+        y += icon + gap;
+        if (!m_name.isEmpty()) {
+            painter.setPen(m_text);
+            const QRectF line(where.left() + 12, y, where.width() - 24, nameHeight);
+            painter.drawText(line, Qt::AlignHCenter | Qt::AlignVCenter, metrics.elidedText(m_name, Qt::ElideRight, line.width()));
+            y += nameHeight;
+        }
+        if (!dots) {
+            return;
+        }
+        painter.setPen(Qt::NoPen);
+        const qreal turn = (m_clock.elapsed() % 1200) / 1200.0 * 3.0; // (each dot has a third of the turn)
+        for (int i = 0; i < 3; ++i) {
+            const qreal mine = std::fmod(turn - i + 3.0, 3.0);
+            const qreal lit = (s_chosen.style == Chosen::Still || mine >= 1.0) ? 0.0 : std::sin(mine * M_PI);
+            painter.setBrush(inked(0.16 + 0.40 * lit));
+            painter.drawEllipse(QPointF(where.center().x() + (i - 1) * 18.0, y + 18), 4.0, 4.0);
+        }
+    }
+
+    // a track, and on it a stretch of the accent that crosses it, growing and shrinking as it goes, every 1.4 s (the
+    // Style "line", across the sheet under the title; some kinds have one of their own)
+    void runLine(QPainter &painter, const QRectF &track)
+    {
+        const qreal round = track.height() / 2;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(inked(m_dark ? 0.10 : 0.08));
+        painter.drawRoundedRect(track, round, round);
+        const qreal phase = (m_clock.elapsed() % 1400) / 1400.0;
+        const qreal head = qMin(1.0, phase * 1.5), tail = qMax(0.0, phase * 1.5 - 0.5);
+        QColor accent = m_highlight;
+        accent.setAlphaF(0.90);
+        painter.setBrush(accent);
+        painter.drawRoundedRect(QRectF(track.left() + track.width() * tail, track.top(), track.width() * (head - tail), track.height()), round, round);
+    }
+
     // The sheet of a Breeze NG Aurora window, with the look's own settings (breezengrc [Common]): the window colour as
     // see-through as the windows are, the lights of the accent in its corners, the grain. Another look, or no Breeze
     // NG: none (a plain sheet is drawn). Made at half the size and stretched: the lights are soft, and every pixel of
@@ -364,6 +578,9 @@ private:
         const qreal strength = (m_dark ? 1.0 : 0.95) * qBound(0, common.readEntry("AuroraLights", 100), 180) / 100.0;
         const qreal ratio = 0.5;
         QImage image((QSizeF(size()) * ratio).toSize().expandedTo(QSize(1, 1)), QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull()) {
+            return; // (no memory for it: the plain sheet is drawn, as with another look)
+        }
         image.setDevicePixelRatio(ratio);
         image.fill(Qt::transparent);
         QPainter painter(&image);
@@ -392,9 +609,11 @@ private:
     }
 
     QString m_name;
+    QString m_label; // the kind "discreet": what the pill says
     QIcon m_icon;
     Shape m_shape;
     bool m_bare;
+    Chosen::Kind m_kind;
     QColor m_window, m_text, m_highlight;
     bool m_dark = true;
     QImage m_glass;
@@ -426,6 +645,7 @@ public:
             remember(w);
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
+            m_growing.remove(w);
             m_held.remove(w);
             m_looking.remove(w);
         });
@@ -460,19 +680,30 @@ public:
         for (auto it = m_fading.constBegin(); it != m_fading.constEnd(); ++it) {
             it.key()->setOpacity(it.value());
         }
-        for (Start &start : m_starts) {
-            delete start.screen;
+        // (each start out of the list before its pre-screen is deleted: see end())
+        while (!m_starts.isEmpty()) {
+            const Start gone = m_starts.takeFirst();
+            delete gone.screen;
         }
-        if (m_bouncing) {
-            QTimer::singleShot(0, effects, [] {
+        for (const QPointer<PreScreen> &leaving : std::as_const(m_leaving)) {
+            delete leaving; // (a pill caught while it fades)
+        }
+        // KWin's bouncing icon is left as it was found, on or off. (Only "on" was given back: with "bounce" chosen
+        // on a system where it was off, this effect loaded it and left it loaded behind itself; review of 2026-12-15.)
+        const bool was = m_bouncing;
+        QTimer::singleShot(0, effects, [was] {
+            const bool is = effects->isEffectLoaded(QStringLiteral("startupfeedback"));
+            if (was && !is) {
                 effects->loadEffect(QStringLiteral("startupfeedback"));
-            });
-        }
+            } else if (!was && is) {
+                effects->unloadEffect(QStringLiteral("startupfeedback"));
+            }
+        });
     }
 
 private:
     // KWin's own sign of a start, the icon bouncing by the pointer: there only when the settings choose it. (Not
-    // beside the pre-screen, which is the sign itself; it is given back as it was when this effect goes.)
+    // beside the pre-screen, which is the sign itself; it is given back as it was when this effect goes, loaded or not.)
     void bounce()
     {
         const bool loaded = effects->isEffectLoaded(QStringLiteral("startupfeedback"));
@@ -486,6 +717,8 @@ private:
     struct Start {
         QString token;
         QString program; // the desktop file's name, as windows tell it
+        QStringList alike; // all the programs that name the start's icon, when they are several: it may be any of them
+        bool sure = true; // "program" is the one that is starting, not a guess among those (see started())
         QString name;
         QIcon icon;
         QPointer<PreScreen> screen;
@@ -494,39 +727,46 @@ private:
         bool maximized = false; // the pre-screen fills the screen, as the program's window did last time
         Shape shape = Shape::Generic;
 
-        QPointer<Window> waiting; // the program's window, there but kept unseen until the pre-screen is let go (a resize)
+        QPointer<Window> window; // the program's window this start is for: the first that came, and only that one
+        QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
+        Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
+        RectF expected; // the kind "tile": where the program's window is to go, if a place of it is remembered
+        QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
+        bool serialKnown = false;
+        quint32 serial = 0; // the compositor's count of events at that moment: what the user did after it has a later one
     };
 
     // ---- whose start
 
-    // the program an icon stands for: the installed program that names it (one of those we know a place of, if several do)
-    static KService::Ptr programOf(const QIcon &icon, const QSettings &places)
+    // the programs an icon stands for: the installed programs that name it (which of them is starting: see started())
+    static KService::List programsOf(const QIcon &icon)
     {
+        KService::List found;
         const QString name = icon.name();
         if (name.isEmpty()) {
-            return {};
+            return found;
         }
-        KService::Ptr found;
         const KService::List all = KService::allServices();
         for (const KService::Ptr &service : all) {
-            if (service->icon() != name || service->noDisplay()) {
-                continue;
-            }
-            if (places.contains(service->desktopEntryName())) {
-                return service;
-            }
-            if (!found) {
-                found = service;
+            if (service->icon() == name && !service->noDisplay()) {
+                found.append(service);
             }
         }
         return found;
     }
 
+    // the start a window of that program belongs to: the start of the program, or of one that has the same icon (the
+    // start may have been that one's: see started())
     Start *find(const QString &program)
     {
         for (Start &start : m_starts) {
             if (start.program.compare(program, Qt::CaseInsensitive) == 0) {
+                return &start;
+            }
+        }
+        for (Start &start : m_starts) {
+            if (start.alike.contains(program, Qt::CaseInsensitive)) {
                 return &start;
             }
         }
@@ -543,6 +783,12 @@ private:
         start.icon = icon;
         start.shape = shapeOf(program, categories);
         start.since.start();
+        start.kind = s_chosen.kind;
+        start.from = effects->cursorPos();
+        if (waylandServer() && waylandServer()->display()) {
+            start.serial = waylandServer()->display()->serial();
+            start.serialKnown = true;
+        }
         m_starts.append(start);
         return &m_starts.last();
     }
@@ -554,26 +800,73 @@ private:
         readChosen();
         m_places.sync();
         bounce();
-        const KService::Ptr service = programOf(icon, m_places);
-        if (!service) {
+        const KService::List named = programsOf(icon);
+        if (named.isEmpty()) {
             tell(QStringLiteral("a start with the icon \"%1\": no program found for it").arg(icon.name()));
             return;
         }
+        // Which program it is. The icon is all that KWin tells an effect of a start (the application's name stays
+        // inside KWin's handling of the start: nothing an effect can ask, KWin 6.8), and several installed programs
+        // can name the same icon. The first of them with a remembered place used to be taken for the one starting:
+        // the other then came up as that one, with its name, place and exclusion, and its window was not known for
+        // the start's when it came (review of 2026-12-15). Now:
+        //   one program names the icon: it is that one;
+        //   several do, and only one of them has ever had a window here: taken for that one, the likeliest;
+        //   otherwise it is not known which: the pre-screen is a plain one, of the default size where KWin places
+        //   it, with the name only if they all have the same, and nothing remembered of any of them is used.
+        // In every case the window of any of them is the start's when it comes (see find() and arrived()), and a
+        // program that the settings exclude gets no pre-screen also when it is only one of the possible ones: an
+        // exclusion is something the user asked for, a pre-screen missing for the other program is the smaller harm.
+        KService::Ptr service = named.first();
+        QStringList alike;
+        bool sure = true;
+        bool sameName = true;
+        if (named.size() > 1) {
+            int known = 0;
+            for (const KService::Ptr &one : named) {
+                const QString entry = one->desktopEntryName();
+                alike.append(entry);
+                sameName = sameName && one->name() == named.first()->name();
+                if (m_places.contains(entry) || m_places.contains(QStringLiteral("Bare/") + entry)) {
+                    if (++known == 1) {
+                        service = one;
+                    }
+                }
+            }
+            sure = known == 1;
+            if (!sure) {
+                service = named.first();
+            }
+        }
         const QString program = service->desktopEntryName();
-        if (s_chosen.feedback != Chosen::PreScreenShown || s_chosen.exclude.contains(program, Qt::CaseInsensitive)) {
-            tell(QStringLiteral("%1 is starting: no pre-screen, by the settings").arg(program));
+        bool excluded = s_chosen.exclude.contains(program, Qt::CaseInsensitive);
+        for (const QString &entry : std::as_const(alike)) {
+            excluded = excluded || s_chosen.exclude.contains(entry, Qt::CaseInsensitive);
+        }
+        if (s_chosen.feedback != Chosen::PreScreenShown || excluded) {
+            tell(QStringLiteral("%1 is starting: no pre-screen, by the settings").arg(alike.isEmpty() ? program : alike.join(QStringLiteral(" or "))));
             return;
         }
-        tell(QStringLiteral("%1 is starting").arg(program));
+        if (alike.isEmpty()) {
+            tell(QStringLiteral("%1 is starting").arg(program));
+        } else {
+            tell(QStringLiteral("a start with the icon \"%1\", which %2 name: %3").arg(icon.name(), alike.join(QStringLiteral(", ")), sure ? QStringLiteral("taken for %1, the only one seen here before").arg(program) : QStringLiteral("not known which, a plain pre-screen")));
+        }
         // (a window of it that is open already: the start brings that one forward, or opens another beside it; a
         // pre-screen is for a program that is not there yet)
-        begin(token, program, icon, service->name(), service->categories());
+        Start *start = begin(token, program, icon, service->name(), sure ? service->categories() : QStringList());
+        start->alike = alike;
+        start->sure = sure;
+        if (!sure) {
+            start->name = sameName ? service->name() : QString();
+            start->shape = Shape::Generic;
+        }
         // A program whose window came soon after the moment of the pre-screen the last time would have its
         // pre-screen up for an instant only, a flash before the window (Konsole: there after 260 ms, the pre-screen
         // from 150: a tenth of a second of it, 2026-12-15). For such a program the pre-screen waits a quarter of a
         // second longer than the program took: it shows only if this start is slower than the last, the first after
         // a login for one.
-        const int took = m_places.value(QStringLiteral("Took/") + program, -1).toInt();
+        const int took = sure ? m_places.value(QStringLiteral("Took/") + program, -1).toInt() : -1;
         const int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
         QTimer::singleShot(wait, this, [this, token] {
             tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
@@ -615,8 +908,26 @@ private:
                         release(held); // (never left unseen, however the pre-screen went)
                     }
                 }
-                delete m_starts.at(i).screen;
-                m_starts.removeAt(i);
+                // The start is taken out of the list before its pre-screen is deleted. A pre-screen deleted while it
+                // is being resized tells that the resize is finished from inside the delete; whoever listens (see
+                // arrived()) looked the start up, found it still listed with no pre-screen left and ended it a second
+                // time, in here: the entry was removed there, and then once more below with a place in the list
+                // that was no longer its own, another start's or none (found reading the code, review of 2026-12-15;
+                // not seen happening).
+                const Start gone = m_starts.takeAt(i);
+                if (gone.kind == Chosen::Discreet && gone.screen) {
+                    // (the pill does not vanish, it fades: however its start ended, the window there or not)
+                    if (Window *pill = windowOf(gone)) {
+                        const QPointer<PreScreen> leaving = gone.screen;
+                        m_leaving.removeAll(QPointer<PreScreen>()); // (those that are gone already)
+                        m_leaving.append(leaving);
+                        fade(pill, pill->opacity(), 0.0, 220, [leaving] {
+                            delete leaving;
+                        });
+                        return;
+                    }
+                }
+                delete gone.screen;
                 return;
             }
         }
@@ -624,14 +935,65 @@ private:
 
     // ---- the pre-screen
 
+    // The kind "discreet": no window where the program's is going to be, a small pill at the top of the screen in
+    // use, in the middle, 14 px under the top of the room the panels leave (under a panel at the top, not over it).
+    // The program's window is not this effect's business then: it is not told a place or a size, not held, not
+    // moved, and opens as it does without NG Launch, with the compositor's own animation. The pill fades when the
+    // window is there or the start ends (see arrived() and end()).
+    void showPill(Start *start)
+    {
+        auto *screen = new PreScreen(start->name, start->icon, start->shape, true, Chosen::Discreet);
+        start->screen = screen;
+        const QSize size = screen->pillSize();
+        screen->resize(size);
+        screen->show();
+        Window *window = workspace()->findInternal(screen);
+        if (!window) {
+            tell(QStringLiteral("%1: the pill is not a window of the compositor's").arg(start->program));
+            return;
+        }
+        LogicalOutput *output = workspace()->activeOutput();
+        const RectF area = output ? workspace()->clientArea(MaximizeArea, output) : workspace()->clientArea(MaximizeArea, window);
+        window->moveResize(RectF(area.x() + (area.width() - size.width()) / 2, area.y() + 14, size.width(), size.height()));
+        window->setKeepAbove(true);
+        window->setSkipTaskbar(true);
+        window->setSkipPager(true);
+        window->setSkipSwitcher(true);
+        if (EffectWindow *effect = window->effectWindow()) {
+            effect->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+            effect->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+        }
+        window->setOpacity(0.0);
+        fade(window, 0.0, 1.0, 140);
+        tell(QStringLiteral("%1: a pill at %2").arg(start->program, rectText(window->frameGeometry())));
+    }
+
     void show(Start *start)
     {
+        if (start->kind == Chosen::Discreet) {
+            showPill(start);
+            return;
+        }
         // (a program that draws its own title bar, as its last window had no frame of the compositor's: a bare sheet)
-        const bool bare = m_places.value(QStringLiteral("Bare/") + start->program).toBool();
-        auto *screen = new PreScreen(start->name, start->icon, start->shape, bare);
+        // (of a start that may be any of several programs nothing remembered is used: see started())
+        // (the outline is always one: a title bar over a sheet that is nearly not there would be the only thing
+        // seen of it. As any bare sheet it has no frame to be held by, and is moved the way a window without a title
+        // bar is, with Meta and the mouse; the hand-over of a drag is the same.)
+        // The tile is a small card and not the window to come: it is as large as a card, it stands in the middle of
+        // the place where the window is expected, and that place is kept in the start (expected) for the window,
+        // which must not be given the card's. With no place remembered the card is where KWin puts a new window of
+        // its size, nothing is expected, and the program's window is left where KWin and the program put it and as
+        // large: the 900x600 of the other kinds is the pre-screen's own size, which the window then continues; a
+        // card has no size to continue.
+        const bool small = start->kind == Chosen::Tile;
+        const auto cardAt = [](const RectF &place) {
+            return RectF(place.x() + (place.width() - 220) / 2, place.y() + (place.height() - 150) / 2, 220, 150);
+        };
+        const bool bare = (start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool()) || start->kind == Chosen::Outline || small;
+        auto *screen = new PreScreen(start->name, start->icon, start->shape, bare, start->kind);
         start->screen = screen;
-        const QRect known = s_chosen.remember ? m_places.value(start->program).toRect() : QRect();
-        screen->resize(known.isValid() ? known.size() : QSize(900, 600));
+        const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
+        screen->resize(small ? QSize(220, 150) : known.isValid() ? known.size() : QSize(900, 600));
         screen->show();
         Window *window = workspace()->findInternal(screen);
         if (!window) {
@@ -640,7 +1002,10 @@ private:
         }
         if (known.isValid()) {
             // (the place remembered is the whole frame's, title bar included)
-            window->moveResize(RectF(known));
+            window->moveResize(small ? cardAt(RectF(known)) : RectF(known));
+            if (small) {
+                start->expected = RectF(known);
+            }
         }
         // A program whose window was maximized last time: its pre-screen is maximized too. The place kept for it is
         // the one it goes back to when it is no longer maximized; shown there, the pre-screen of a maximized Firefox
@@ -650,18 +1015,24 @@ private:
         // place that hangs out of that room is brought back into it.)
         const RectF area = workspace()->clientArea(MaximizeArea, window);
         const bool fills = known.isValid() && known.width() >= area.width() - 2 && known.height() >= area.height() - 2;
-        if ((s_chosen.remember && m_places.value(QStringLiteral("Maximized/") + start->program).toBool()) || fills) {
+        if ((s_chosen.remember && start->sure && m_places.value(QStringLiteral("Maximized/") + start->program).toBool()) || fills) {
             // (a window of the compositor's own cannot be maximized as a program's can, the request does nothing: it
             // is given the room a maximized window fills)
             start->maximized = true;
-            window->moveResize(area);
+            window->moveResize(small ? cardAt(area) : area);
+            if (small) {
+                start->expected = area;
+            }
         } else if (known.isValid() && area.isValid()) {
-            RectF inside = window->frameGeometry();
+            RectF inside = small ? RectF(known) : window->frameGeometry();
             inside.setWidth(qMin(inside.width(), area.width()));
             inside.setHeight(qMin(inside.height(), area.height()));
             inside.moveLeft(qBound(area.left(), inside.left(), area.right() - inside.width()));
             inside.moveTop(qBound(area.top(), inside.top(), area.bottom() - inside.height()));
-            if (inside != window->frameGeometry()) {
+            if (small) {
+                start->expected = inside;
+                window->moveResize(cardAt(inside));
+            } else if (inside != window->frameGeometry()) {
                 window->moveResize(inside);
             }
         }
@@ -680,7 +1051,17 @@ private:
         }
         window->setOpacity(0.0);
         fade(window, 0.0, 1.0, 140);
-        if (QFileInfo(QStringLiteral("/tmp/ng-launch-film")).isDir() && !m_film.running) {
+        if (start->kind == Chosen::Grow) {
+            // (it comes out of the point where the program was started, while it fades in: see paintWindow())
+            if (EffectWindow *effect = window->effectWindow()) {
+                Growing growing;
+                growing.from = start->from;
+                growing.since.start();
+                m_growing.insert(effect, growing);
+                effects->addRepaintFull();
+            }
+        }
+        if (QFileInfo(aid(QStringLiteral("film"))).isDir() && !m_film.running) {
             // (a debugging aid: with that folder there, the top of this place on the screen is kept frame by frame
             // for four seconds, as it is really shown, and written there at the end)
             m_film.running = true;
@@ -699,6 +1080,21 @@ private:
         return start.screen ? workspace()->findInternal(start.screen) : nullptr;
     }
 
+    // Whether the user has gone to another window since the start began: the active window is neither the pre-screen
+    // nor the program's own, and the user has clicked or typed in it after the start. KWin keeps for each window
+    // the serial of the last thing the user did in it (it is what KWin's own guard against stolen focus goes by), and
+    // the start keeps the serial of its beginning. A window that is active only because the compositor made it so
+    // (the launcher's menu closed and the window under it got the focus back) has an older one, and is not a choice
+    // of the user's.
+    bool elsewhere(const Start &start, Window *itsWindow) const
+    {
+        Window *active = workspace()->activeWindow();
+        if (!active || !start.serialKnown || active == itsWindow || active == windowOf(start)) {
+            return false;
+        }
+        return qint32(active->lastUsageSerial() - start.serial) > 0; // (serials wrap round: later, not larger)
+    }
+
     // ---- the program's own window
 
     // just created, nothing drawn: once it says whose it is, it is told the pre-screen's size, so that the first
@@ -714,12 +1110,23 @@ private:
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
             }
+            if (start->kind == Chosen::Discreet) {
+                return; // (the window is left to itself: see showPill())
+            }
+            if (start->window && start->window != window && !start->window->isDeleted()) {
+                return; // (the start has its window already: see arrived())
+            }
             m_early.insert(window);
             connect(window, &QObject::destroyed, this, [this, window] {
                 m_early.remove(window);
             });
-            tell(QStringLiteral("%1: its window is being made, told %2").arg(start->program, rectText(screen->frameGeometry())));
-            window->moveResize(screen->frameGeometry());
+            // (the tile is not the size of a window: the window is told the place expected for it, if there is one)
+            const RectF told = start->kind == Chosen::Tile ? start->expected : screen->frameGeometry();
+            if (start->kind == Chosen::Tile && !told.isValid()) {
+                return;
+            }
+            tell(QStringLiteral("%1: its window is being made, told %2").arg(start->program, rectText(told)));
+            window->moveResize(told);
         };
         connect(window, &Window::desktopFileNameChanged, this, early);
         early();
@@ -737,7 +1144,26 @@ private:
         if (!start) {
             return;
         }
+        // One start is for one window. A program that opens two at once (or a second one while the first is still
+        // held back) had both taken for the start's: the second took the first one's place in "waiting" during a
+        // resize of the pre-screen, and the first, parked unseen with nobody left to show it, stayed invisible (found
+        // reading the code, review of 2026-12-15; not seen happening). The second window is left alone: it opens as
+        // any window does. Should the first be gone before it was shown (a splash), the next one is the start's.
+        if (start->window && start->window != window && !start->window->isDeleted()) {
+            tell(QStringLiteral("%1: another window of it, the start has one already: left alone").arg(start->program));
+            return;
+        }
+        start->window = window;
         start->windowCame = true;
+        if (start->program.compare(window->desktopFileName(), Qt::CaseInsensitive) != 0) {
+            // (the start of an icon that several programs name, and it was another of them: from here on the start is
+            // that program's, so that what is learnt of this window, how long it took, whether it is opaque, is kept
+            // under its own name)
+            tell(QStringLiteral("%1: the start taken for it was of %2, which has the same icon").arg(start->program, window->desktopFileName()));
+            start->program = window->desktopFileName();
+        }
+        start->alike.clear();
+        start->sure = true;
         // (how long the program took, for the next time: see started())
         m_places.setValue(QStringLiteral("Took/") + start->program, int(start->since.elapsed()));
         const QString token = start->token;
@@ -748,8 +1174,14 @@ private:
             end(token, QString());
             return;
         }
+        if (start->kind == Chosen::Discreet) {
+            // (nothing to take the place of: the window opens by itself, the pill goes)
+            end(token, QStringLiteral("its window is there"));
+            return;
+        }
         w->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
-        if (screen->isInteractiveResize()) {
+        if (screen->isInteractiveResize() && start->kind != Chosen::Tile) {
+            // (not the tile: its size is not the window's, there is nothing of a resize to carry over; see take())
             // The pre-screen is being resized by an edge or a corner. The window cannot take that up as it takes up
             // a drag: its size changes only when the program has drawn it anew, so for a moment it is not where the
             // pointer holds it, and the resize went on from the wrong place (2026-12-14). It waits unseen instead,
@@ -790,11 +1222,15 @@ private:
         // (held by the pointer at this moment: the pre-screen is let go where it is, and the program's window is taken
         // up in its place under the same pointer, so the drag goes on with the real window. Before, the pre-screen
         // went away under the hand and the drag ended there)
-        const bool dragged = screen->isInteractiveMove();
-        if (dragged) {
+        // (The tile is a card that stands for the window, not the window to come: one that is being moved, or
+        // resized, is let go and nothing is handed over; the window goes where it is expected, not where the card
+        // is or was taken to, and not at the card's size. With no place expected it is not moved at all.)
+        const bool small = start->kind == Chosen::Tile;
+        const bool dragged = !small && screen->isInteractiveMove();
+        if (dragged || (small && (screen->isInteractiveMove() || screen->isInteractiveResize()))) {
             screen->endInteractiveMoveResize();
         }
-        const RectF place = screen->frameGeometry();
+        const RectF place = small ? start->expected : screen->frameGeometry();
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
         // a starting entry in place of the program's icon for seconds after the window was closed (2026-12-14). The
@@ -809,41 +1245,51 @@ private:
         // the button's release did), so asked after the hand-over it stayed unfocused for as long as the drag went on.
         // Only once the start is over (by the program's request, or by the one made just above): made active
         // earlier, the program's request would find nothing to do and the start would stay open.
-        if (start->over) {
+        // And not when the user has gone to another window meanwhile. A start is also told over when KWin refuses
+        // the program's request, which it does when the user has worked in another window since: made active here
+        // all the same, a slow program's window took the keys from the window the user was typing in (found reading
+        // the code, review of 2026-12-15). With the pre-screen in the hand (dragged, or let go of a resize just now)
+        // the pre-screen is what the user chose, whichever window is the active one: its window is made active.
+        if (start->over && (dragged || unseen || !elsewhere(*start, window))) {
             workspace()->activateWindow(window, true);
+        } else if (start->over) {
+            tell(QStringLiteral("%1: the user is in another window, its window is not made the active one").arg(start->program));
         }
         if (start->maximized && !dragged && !window->isFullScreen()) {
             // (the pre-screen fills the screen, by what was remembered or by the user's hand meanwhile: so does the window)
             if (window->maximizeMode() != MaximizeFull) {
                 window->setMaximize(true, true);
             }
-        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen()) {
+        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && (!small || place.isValid())) {
             window->moveResize(place);
             if (dragged) {
                 const bool taken = window->performMousePressCommand(Options::MouseUnrestrictedMove, effects->cursorPos());
                 tell(QStringLiteral("%1: the pre-screen was being dragged, the drag %2").arg(start->program, taken ? QStringLiteral("goes on with the window") : QStringLiteral("could not be handed over")));
             }
         }
-        tell(QStringLiteral("%1: its window is there, put at %2 (it came at %3)").arg(start->program, rectText(place), rectText(w->frameGeometry())));
+        tell(QStringLiteral("%1: its window is there, %2 (it came at %3)").arg(start->program, place.isValid() ? QStringLiteral("put at ") + rectText(place) : QStringLiteral("left where it came"), rectText(w->frameGeometry())));
         if (EffectWindow *screenEffect = screen->effectWindow()) {
             screenEffect->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
         }
         // The pre-screen dissolves into the window: over a fifth of a second the window comes up as the pre-screen
         // fades, each as much as the other, so that what is seen is the shapes filling in. A window that is being
         // dragged takes the place at once: the pre-screen stays where it was let go, and would be left behind as a
-        // ghost. Should the focus have gone elsewhere with the pre-screen, the window gets it back.
+        // ghost. Should the focus have gone elsewhere with the pre-screen, the window gets it back: not when it is
+        // the user who took it elsewhere, by a click on another window while this one was held or coming up (see
+        // elsewhere(); asked before the start is ended, which is where the pre-screen goes). A window that was
+        // handed a drag is in the user's hand, and gets it in any case.
         const QPointer<Window> arrivedWindow(window);
-        const auto finish = [this, token, arrivedWindow] {
-            const bool over = [this, &token] {
+        const auto finish = [this, token, arrivedWindow, dragged] {
+            const bool wanted = [this, &token, &arrivedWindow, dragged] {
                 for (const Start &known : std::as_const(m_starts)) {
                     if (known.token == token) {
-                        return known.over;
+                        return known.over && (dragged || !elsewhere(known, arrivedWindow));
                     }
                 }
                 return false;
             }();
             end(token, QStringLiteral("its window took its place"));
-            if (over && arrivedWindow && workspace()->activeWindow() != arrivedWindow) {
+            if (wanted && arrivedWindow && workspace()->activeWindow() != arrivedWindow) {
                 workspace()->activateWindow(arrivedWindow, true);
                 tell(QStringLiteral("the focus had gone elsewhere with the pre-screen: given to the window"));
             }
@@ -866,13 +1312,14 @@ private:
         // window was shown too soon, still in its first opaque look: that is what the holding is for.)
         const QPointer<Window> screenWindow(screen);
         const QString program = start->program;
-        hold(w, program, [this, w, screenWindow, finish, program](bool content, qint64 waited, int cover) {
+        const bool thin = start->kind == Chosen::Outline; // (its sheet hides far less than the glass: see PreScreen)
+        hold(w, program, [this, w, screenWindow, finish, program, thin](bool content, qint64 waited, int cover) {
             tell(QStringLiteral("%1: its window %2 after %3 ms (it hides %4/16 of the desktop): the pre-screen dissolves into it")
                      .arg(program, content ? QStringLiteral("has settled") : QStringLiteral("still shows nothing"))
                      .arg(waited)
                      .arg(cover));
             if (screenWindow) {
-                const qreal ofScreen = qBound(0.10, sheetAlpha(), 0.98);
+                const qreal ofScreen = qBound(0.10, thin ? 0.18 : sheetAlpha(), 0.98);
                 const qreal ofWindow = qBound(0.10, cover / 16.0, 1.0);
                 fade(screenWindow, screenWindow->opacity(), 0.0, s_chosen.dissolve, {}, [ofScreen, ofWindow](qreal t) {
                     // (together: from the pre-screen's glass to the window's, in a straight line)
@@ -943,7 +1390,7 @@ private:
             return;
         }
         found->told = true;
-        if (chatty() && QFileInfo(QStringLiteral("/tmp/ng-launch-looks")).isDir()) {
+        if (chatty() && QFileInfo(aid(QStringLiteral("looks"))).isDir()) {
             QElapsedTimer since;
             since.start();
             m_looking.insert(w, since);
@@ -1029,14 +1476,14 @@ private:
         if (image.isNull()) {
             return result;
         }
-        if (chatty() && QFileInfo(QStringLiteral("/tmp/ng-launch-looks")).isDir()) {
+        if (chatty() && QFileInfo(aid(QStringLiteral("looks"))).isDir()) {
             // (for looking at what a window showed and when: a folder made by hand turns this on)
             static QElapsedTimer clock;
             static int number = 0;
             if (!clock.isValid()) {
                 clock.start();
             }
-            image.save(QStringLiteral("/tmp/ng-launch-looks/%1-%2ms.png").arg(++number, 4, 10, QLatin1Char('0')).arg(clock.elapsed()));
+            image.save(aid(QStringLiteral("looks/%1-%2ms.png")).arg(++number, 4, 10, QLatin1Char('0')).arg(clock.elapsed()));
         }
         // (colours told apart by their upper four bits a channel; how many pixels are not of the commonest one)
         QHash<quint32, int> seen;
@@ -1067,13 +1514,16 @@ private:
 public:
     bool isActive() const override
     {
-        return !m_held.isEmpty() || !m_looking.isEmpty() || m_film.running;
+        return !m_held.isEmpty() || !m_looking.isEmpty() || m_film.running || !m_growing.isEmpty();
     }
 
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
     {
         if (m_held.contains(w)) {
             data.setTranslucent();
+        }
+        if (m_growing.contains(w)) {
+            data.setTransformed(); // (painted elsewhere and smaller than it is: KWin has to know)
         }
         effects->prePaintWindow(view, w, data);
     }
@@ -1087,6 +1537,25 @@ public:
             }
             data.multiplyOpacity(found->shown);
         }
+        // The kind "grow": for a quarter of a second the pre-screen is painted smaller than it is, from a tenth of
+        // its size at the point where the program was started to its whole size in its place, quickly at first and
+        // slowing down as it gets there. Only the painting: the window itself is in its place from the start. (The
+        // scale is about the window's top left corner; the shift puts the middle of what is painted on the way from
+        // that point to the middle of the window.)
+        const auto growing = m_growing.constFind(w);
+        if (growing != m_growing.constEnd()) {
+            const qreal t = qBound(0.0, growing->since.elapsed() / qreal(GrowTime), 1.0);
+            if (t < 1.0) {
+                const qreal eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                const qreal scale = 0.10 + 0.90 * eased;
+                const RectF frame = w->frameGeometry();
+                const QPointF middle(frame.x() + frame.width() / 2, frame.y() + frame.height() / 2);
+                const QPointF now = growing->from + (middle - growing->from) * eased;
+                data.setXScale(data.xScale() * scale);
+                data.setYScale(data.yScale() * scale);
+                data.translate(now.x() - frame.width() * scale / 2 - frame.x(), now.y() - frame.height() * scale / 2 - frame.y());
+            }
+        }
         return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
     }
 
@@ -1095,20 +1564,39 @@ public:
         if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
             return false;
         }
+        // (a pre-screen that is growing is painted anew at every frame, the whole screen with it: it is not where its
+        // window is; done growing, it is forgotten here, and one more frame shows it as it is)
+        bool grows = !m_growing.isEmpty();
+        for (auto it = m_growing.begin(); it != m_growing.end();) {
+            if (it->since.elapsed() >= GrowTime) {
+                it = m_growing.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (grows) {
+            effects->addRepaintFull();
+        }
         if (m_film.running) {
             const Rect device = viewport.mapToDeviceCoordinatesAligned(m_film.area);
             const QSize whole = renderTarget.size();
             if (device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
                 && device.y() + device.height() <= whole.height() && m_film.frames.size() < 400) {
                 QImage frame(device.width(), device.height(), QImage::Format_RGBA8888);
-                glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits()); // (the screen is kept top row first)
-                m_film.frames.append({m_film.since.elapsed(), frame});
+                // (Read with the rectangle's top as it is and kept without turning it over. OpenGL counts rows from
+                // the bottom, and the review of 2026-12-15 took this for the wrong strip, upside down; the films kept
+                // on the workstation showed the right strip the right way up, so what KWin paints the screen into
+                // there has its top row first. Not tried on a turned screen or on another kind of output.)
+                if (!frame.isNull()) { // (no memory for it: this frame is not kept)
+                    glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits()); // (the screen is kept top row first)
+                    m_film.frames.append({m_film.since.elapsed(), frame});
+                }
             }
             if (m_film.since.elapsed() > 4000) {
                 m_film.running = false;
                 int number = 0;
                 for (const auto &frame : std::as_const(m_film.frames)) {
-                    frame.second.save(QStringLiteral("/tmp/ng-launch-film/%1-%2ms.png").arg(++number, 4, 10, QLatin1Char('0')).arg(frame.first));
+                    frame.second.save(aid(QStringLiteral("film/%1-%2ms.png")).arg(++number, 4, 10, QLatin1Char('0')).arg(frame.first));
                 }
                 m_film.frames.clear();
             } else {
@@ -1138,7 +1626,10 @@ public:
             // for about a quarter of a second they are a dark opaque sheet, long enough to pass for a settled look.
             // A window that hides the desktop wholly is given that long to turn into glass; one that stays opaque
             // is a program that does not follow the look, and is shown as it is.)
-            static const bool glassLook = KSharedConfig::openConfig(QStringLiteral("breezengrc"))->group(QStringLiteral("Common")).readEntry("Variant", QString()) == QLatin1String("Aurora");
+            // (Whether the look is Aurora is read with the other settings, at every start. It was read once here and
+            // kept for as long as KWin ran: after a change of look the wait went on, or never came; review of
+            // 2026-12-15.)
+            const bool glassLook = s_chosen.glass;
             // (A program whose window stayed opaque is remembered, and the next time its window is shown at its first
             // look with something in it: waited for as the others, Konsole came up most of a second after its start,
             // where it used to be there at once, 2026-12-15. Seen as glass one day, it is forgotten again.)
@@ -1152,6 +1643,11 @@ public:
                 }
             }
             if (seen.content && it->opaque && opaqueNow) {
+                // (what was measured goes with it: ready() tells the dissolve how much the window hides, and without
+                // a look kept here it said "wholly", 16, also for a window measured at 14; review of 2026-12-15)
+                it->cover = seen.cover;
+                it->share = seen.share;
+                it->sameSince = now;
                 withContent.append(it.key());
                 continue;
             }
@@ -1266,6 +1762,7 @@ private:
     }
 
     QList<Start> m_starts;
+    QList<QPointer<PreScreen>> m_leaving; // pills whose start is over, while they fade (see end())
     QSet<Window *> m_early;
     QHash<Window *, qreal> m_fading; // windows in a fade, and the opacity each is heading for
     struct Held {
@@ -1287,6 +1784,11 @@ private:
         QElapsedTimer since;
         QList<QPair<qint64, QImage>> frames;
     };
+    struct Growing {
+        QPointF from; // where the program was started
+        QElapsedTimer since;
+    };
+    QHash<EffectWindow *, Growing> m_growing; // pre-screens of the kind "grow" that are still growing
     Film m_film; // (a debugging aid: see show())
     QHash<EffectWindow *, QElapsedTimer> m_looking; // (a debugging aid: see look())
     QHash<EffectWindow *, Held> m_held; // programs' windows held back until they have something to show

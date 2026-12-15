@@ -12,6 +12,7 @@
 
 #include <QFileInfo>
 #include <QImage>
+#include <QStandardPaths>
 #include <QVariant>
 
 #include <epoxy/gl.h>
@@ -30,8 +31,15 @@ const qint64 Pause = 600; // ms between two readings of one window
 const qint64 Settle = 350; // ms a new window is left alone before its first reading
 const qint64 Confirm = 220; // ms after which a new reading is read again, to see that it stays
 const bool ChattyByEnvironment = qEnvironmentVariableIsSet("NG_TITLETONE_DEBUG");
-// (the file can be made and removed while KWin runs, whose environment cannot be changed then)
-#define Chatty (ChattyByEnvironment || QFileInfo::exists(QStringLiteral("/tmp/ng-titletone-debug")))
+// (the file can be made and removed while KWin runs, whose environment cannot be changed then. It is
+// $XDG_RUNTIME_DIR/ng-titletone/debug: in the user's own runtime folder, as NG Launch's aids are and for the same
+// reason, not in /tmp where anyone can make it. No such folder known: an empty name, which no file has)
+QString chattyFile()
+{
+    static const QString folder = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-titletone/debug");
+}
+#define Chatty (ChattyByEnvironment || QFileInfo::exists(chattyFile()))
 const int Restless = 3; // after so many readings in a row that did not stay, the top of the window is taken as moving
 const int Still = 10; // and after so many in a row that agree (some six seconds), as still again: a film that waits a moment at the end of its loop is not still
 
@@ -105,8 +113,17 @@ void TitleToneEffect::watch(EffectWindow *window)
     connect(window, &EffectWindow::windowDecorationChanged, this, [this](EffectWindow *changed) {
         auto found = m_windows.find(changed);
         if (found != m_windows.end()) {
-            found->told = false; // a new decoration knows nothing yet
-            found->tone = QImage();
+            // A new decoration knows nothing yet: it is told at once what the old one had been told, the top of the
+            // window being what it was. (What had been told was forgotten here instead, for the next reading to tell
+            // it anew. But a window taken as moving is told nothing while its readings agree, until ten of them
+            // have, some six seconds: for that long the new decoration had no tone, where the old one had the dark
+            // bar; review of 2026-12-15.) The readings go on as they were.
+            if (found->told && !changed->isDeleted() && changed->decoration()) {
+                changed->decoration()->setProperty("ngTopTone", found->tone);
+            } else {
+                found->told = false; // (no decoration now, or nothing told yet)
+                found->tone = QImage();
+            }
             want(changed);
         }
     });
@@ -257,6 +274,9 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
             column[(width - 1) * 3 + c] = column[(width - 2) * 3 + c] = column.at((width - 3) * 3 + c);
         }
         tone = QImage(width, 1, QImage::Format_RGB32);
+        if (tone.isNull()) {
+            return; // (no memory for it: its row cannot be written; the decoration keeps what it was told)
+        }
         QRgb *out = reinterpret_cast<QRgb *>(tone.scanLine(0));
         int around[2 * Spread + 1];
         for (int x = 0; x < width; ++x) {

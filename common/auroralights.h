@@ -191,6 +191,9 @@ inline void paintAuroraLights(QPainter *painter, const QRectF &rect, const QColo
     const qint8 *specks = grain > 0 ? auroraGrainValues(grain) : nullptr;
     const float perPixel = float(1.0 / scale);
     QImage image(x1 - x0, y1 - y0, QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull()) {
+        return; // (no memory for it: its rows cannot be written; what is under stays as it is, without the lights)
+    }
     for (int y = y0; y < y1; ++y) {
         QRgb *line = reinterpret_cast<QRgb *>(image.scanLine(y - y0));
         const float fy = (y + 0.5f) * perPixel;
