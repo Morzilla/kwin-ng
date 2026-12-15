@@ -440,6 +440,9 @@ private:
         const qreal strength = (m_dark ? 1.0 : 0.95) * qBound(0, common.readEntry("AuroraLights", 100), 180) / 100.0;
         const qreal ratio = 0.5;
         QImage image((QSizeF(size()) * ratio).toSize().expandedTo(QSize(1, 1)), QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull()) {
+            return; // (no memory for it: the plain sheet is drawn, as with another look)
+        }
         image.setDevicePixelRatio(ratio);
         image.fill(Qt::transparent);
         QPainter painter(&image);
@@ -1230,8 +1233,10 @@ public:
             if (device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
                 && device.y() + device.height() <= whole.height() && m_film.frames.size() < 400) {
                 QImage frame(device.width(), device.height(), QImage::Format_RGBA8888);
-                glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits()); // (the screen is kept top row first)
-                m_film.frames.append({m_film.since.elapsed(), frame});
+                if (!frame.isNull()) { // (no memory for it: this frame is not kept)
+                    glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits()); // (the screen is kept top row first)
+                    m_film.frames.append({m_film.since.elapsed(), frame});
+                }
             }
             if (m_film.since.elapsed() > 4000) {
                 m_film.running = false;

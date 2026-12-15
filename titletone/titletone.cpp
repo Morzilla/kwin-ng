@@ -265,6 +265,9 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
             column[(width - 1) * 3 + c] = column[(width - 2) * 3 + c] = column.at((width - 3) * 3 + c);
         }
         tone = QImage(width, 1, QImage::Format_RGB32);
+        if (tone.isNull()) {
+            return; // (no memory for it: its row cannot be written; the decoration keeps what it was told)
+        }
         QRgb *out = reinterpret_cast<QRgb *>(tone.scanLine(0));
         int around[2 * Spread + 1];
         for (int x = 0; x < width; ++x) {
