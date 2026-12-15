@@ -652,6 +652,7 @@ public:
                 now.start();
                 m_activatedAt = now.msecsSinceReference();
             }
+            guard();
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
             m_growing.remove(w);
@@ -686,6 +687,9 @@ public:
 
     ~LaunchEffect() override
     {
+        if (m_guarding) {
+            options->setFocusStealingPreventionLevel(m_levelBefore);
+        }
         // (a window caught in the middle of a fade, or waiting unseen, is left as it was heading for)
         for (auto it = m_fading.constBegin(); it != m_fading.constEnd(); ++it) {
             it.key()->setOpacity(it.value());
@@ -960,6 +964,7 @@ private:
                 // that was no longer its own, another start's or none (found reading the code, review of 2026-12-15;
                 // not seen happening).
                 const Start gone = m_starts.takeAt(i);
+                guard(); // (one start fewer to keep the focus from)
                 if (gone.kind == Chosen::Discreet && gone.screen) {
                     // (the pill does not vanish, it fades: however its start ended, the window there or not)
                     if (Window *pill = windowOf(gone)) {
@@ -1189,12 +1194,42 @@ private:
     }
 
     // ready to be shown
+    // While a program is loading and the user has gone to another window (the panel's menu, another program), the
+    // program's window must not take the focus when it comes. KWin gives it the focus itself, as the window is
+    // mapped, before any effect hears of it (seen in the trace, 2026-12-15: active 1 ms before the hand-over, the
+    // menu closed by that): nothing done at the hand-over can prevent it. So for as long as that is the case KWin's
+    // own guard against windows that take the focus is set to its strictest, and put back the moment the window has
+    // come or the start has ended. The window then comes up without the focus, asking for attention in the task bar.
+    void guard()
+    {
+        bool wanted = false;
+        for (const Start &start : std::as_const(m_starts)) {
+            if (!start.windowCame && elsewhere(start, nullptr)) {
+                wanted = true;
+            }
+        }
+        if (wanted && !m_guarding) {
+            m_guarding = true;
+            m_levelBefore = options->focusStealingPreventionLevel();
+            options->setFocusStealingPreventionLevel(FocusStealingPreventionLevel::Extreme);
+            tell(QStringLiteral("the user went to another window while a program loads: its window will not take the focus"));
+        } else if (!wanted && m_guarding) {
+            m_guarding = false;
+            options->setFocusStealingPreventionLevel(m_levelBefore);
+            tell(QStringLiteral("windows may take the focus again, as before"));
+        }
+    }
+
     void arrived(EffectWindow *w)
     {
         Window *window = w->window();
         if (!window || window->isInternal() || !w->isNormalWindow()) {
             return;
         }
+        // (whatever window it is: by the end of this call the start it belongs to, if any, counts its window as come)
+        QTimer::singleShot(0, this, [this] {
+            guard();
+        });
         tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry())));
         Start *start = find(window->desktopFileName());
         if (!start) {
@@ -1955,6 +1990,8 @@ private:
         QString program;
         QElapsedTimer since;
     };
+    bool m_guarding = false; // KWin's guard against focus stealing is raised by this effect: see guard()
+    FocusStealingPreventionLevel m_levelBefore = FocusStealingPreventionLevel::Low;
     QPointer<Window> m_activated; // the window that last became the active one, and when (ms of the monotonic clock)
     qint64 m_activatedAt = 0;
     QHash<EffectWindow *, Again> m_again; // shown as opaque, by what is remembered: to be looked at once more
