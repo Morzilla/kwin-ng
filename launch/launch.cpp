@@ -23,6 +23,7 @@
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
 #include <options.h>
+#include <wayland/display.h>
 #include <wayland_server.h>
 #include <window.h>
 #include <workspace.h>
@@ -559,6 +560,8 @@ private:
         QPointer<Window> window; // the program's window this start is for: the first that came, and only that one
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
+        bool serialKnown = false;
+        quint32 serial = 0; // the compositor's count of events at that moment: what the user did after it has a later one
     };
 
     // ---- whose start
@@ -606,6 +609,10 @@ private:
         start.icon = icon;
         start.shape = shapeOf(program, categories);
         start.since.start();
+        if (waylandServer() && waylandServer()->display()) {
+            start.serial = waylandServer()->display()->serial();
+            start.serialKnown = true;
+        }
         m_starts.append(start);
         return &m_starts.last();
     }
@@ -768,6 +775,21 @@ private:
         return start.screen ? workspace()->findInternal(start.screen) : nullptr;
     }
 
+    // Whether the user has gone to another window since the start began: the active window is neither the pre-screen
+    // nor the program's own, and the user has clicked or typed in it after the start. KWin keeps for each window
+    // the serial of the last thing the user did in it (it is what KWin's own guard against stolen focus goes by), and
+    // the start keeps the serial of its beginning. A window that is active only because the compositor made it so
+    // (the launcher's menu closed and the window under it got the focus back) has an older one, and is not a choice
+    // of the user's.
+    bool elsewhere(const Start &start, Window *itsWindow) const
+    {
+        Window *active = workspace()->activeWindow();
+        if (!active || !start.serialKnown || active == itsWindow || active == windowOf(start)) {
+            return false;
+        }
+        return qint32(active->lastUsageSerial() - start.serial) > 0; // (serials wrap round: later, not larger)
+    }
+
     // ---- the program's own window
 
     // just created, nothing drawn: once it says whose it is, it is told the pre-screen's size, so that the first
@@ -891,8 +913,15 @@ private:
         // the button's release did), so asked after the hand-over it stayed unfocused for as long as the drag went on.
         // Only once the start is over (by the program's request, or by the one made just above): made active
         // earlier, the program's request would find nothing to do and the start would stay open.
-        if (start->over) {
+        // And not when the user has gone to another window meanwhile. A start is also told over when KWin refuses
+        // the program's request, which it does when the user has worked in another window since: made active here
+        // all the same, a slow program's window took the keys from the window the user was typing in (found reading
+        // the code, review of 2026-12-15). With the pre-screen in the hand (dragged, or let go of a resize just now)
+        // the pre-screen is what the user chose, whichever window is the active one: its window is made active.
+        if (start->over && (dragged || unseen || !elsewhere(*start, window))) {
             workspace()->activateWindow(window, true);
+        } else if (start->over) {
+            tell(QStringLiteral("%1: the user is in another window, its window is not made the active one").arg(start->program));
         }
         if (start->maximized && !dragged && !window->isFullScreen()) {
             // (the pre-screen fills the screen, by what was remembered or by the user's hand meanwhile: so does the window)
@@ -913,19 +942,22 @@ private:
         // The pre-screen dissolves into the window: over a fifth of a second the window comes up as the pre-screen
         // fades, each as much as the other, so that what is seen is the shapes filling in. A window that is being
         // dragged takes the place at once: the pre-screen stays where it was let go, and would be left behind as a
-        // ghost. Should the focus have gone elsewhere with the pre-screen, the window gets it back.
+        // ghost. Should the focus have gone elsewhere with the pre-screen, the window gets it back: not when it is
+        // the user who took it elsewhere, by a click on another window while this one was held or coming up (see
+        // elsewhere(); asked before the start is ended, which is where the pre-screen goes). A window that was
+        // handed a drag is in the user's hand, and gets it in any case.
         const QPointer<Window> arrivedWindow(window);
-        const auto finish = [this, token, arrivedWindow] {
-            const bool over = [this, &token] {
+        const auto finish = [this, token, arrivedWindow, dragged] {
+            const bool wanted = [this, &token, &arrivedWindow, dragged] {
                 for (const Start &known : std::as_const(m_starts)) {
                     if (known.token == token) {
-                        return known.over;
+                        return known.over && (dragged || !elsewhere(known, arrivedWindow));
                     }
                 }
                 return false;
             }();
             end(token, QStringLiteral("its window took its place"));
-            if (over && arrivedWindow && workspace()->activeWindow() != arrivedWindow) {
+            if (wanted && arrivedWindow && workspace()->activeWindow() != arrivedWindow) {
                 workspace()->activateWindow(arrivedWindow, true);
                 tell(QStringLiteral("the focus had gone elsewhere with the pre-screen: given to the window"));
             }
