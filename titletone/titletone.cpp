@@ -123,6 +123,8 @@ void TitleToneEffect::watch(EffectWindow *window)
     fresh.born = m_clock.elapsed();
     m_windows.insert(window, fresh);
     connect(window, &EffectWindow::windowDamaged, this, &TitleToneEffect::want);
+    // (let go after a move or a resize: read now, see paintScreen)
+    connect(window, &EffectWindow::windowFinishUserMovedResized, this, &TitleToneEffect::want);
     connect(window, &EffectWindow::windowFrameGeometryChanged, this, [this](EffectWindow *changed) {
         want(changed);
     });
@@ -174,6 +176,9 @@ bool TitleToneEffect::isActive() const
 {
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
+        if (!it.key()->isDeleted() && (it.key()->isUserMove() || it.key()->isUserResize())) {
+            continue; // (not read while it is in the user's hand: see paintScreen)
+        }
         if ((it->wanted && now >= it->notBefore) || settled(it.key(), *it)) {
             return true;
         }
@@ -189,6 +194,18 @@ bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const Render
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
         const bool isSettled = settled(it.key(), *it);
+        // A window in the user's hand, being moved or resized, is not read: its top is what it was, and the reading
+        // draws the window once more, off screen, through the other effects, the blur among them, which then has the
+        // wrong picture behind the window for the frame on the screen: the window flickered between see-through and
+        // opaque while it was dragged, at every reading (Kontact, 2026-12-15; a window just opened is read every
+        // 90 ms). It is read when it is let go.
+        if (!it.key()->isDeleted() && (it.key()->isUserMove() || it.key()->isUserResize())) {
+            if (it->wanted || isSettled) {
+                it->wanted = true;
+                it->notBefore = qMax(it->notBefore, now + 150);
+            }
+            continue;
+        }
         if ((it->wanted && now >= it->notBefore) || isSettled) {
             it->wanted = false;
             it->notBefore = now + (now - it->born < Young ? YoungPause : Pause);

@@ -644,10 +644,20 @@ public:
         connect(effects, &EffectsHandler::windowClosed, this, [this](EffectWindow *w) {
             remember(w);
         });
+        // (which window became the active one, and when: see elsewhere())
+        connect(workspace(), &Workspace::windowActivated, this, [this](Window *window) {
+            if (window && !window->isInternal()) {
+                m_activated = window;
+                QElapsedTimer now;
+                now.start();
+                m_activatedAt = now.msecsSinceReference();
+            }
+        });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
             m_growing.remove(w);
             m_held.remove(w);
             m_looking.remove(w);
+            m_again.remove(w);
         });
         if (waylandServer()) {
             // (a window that has just been created, before it has drawn or been told a size)
@@ -1124,7 +1134,18 @@ private:
     bool elsewhere(const Start &start, Window *itsWindow) const
     {
         Window *active = workspace()->activeWindow();
-        if (!active || !start.serialKnown || active == itsWindow || active == windowOf(start)) {
+        if (!active || active == itsWindow || active == windowOf(start)) {
+            return false;
+        }
+        // (A window that became the active one well after the start began: the user opened it or went to it. The
+        // menu of the panel, opened while a program was loading, was closed by the program's window when it came:
+        // the menu had been opened with a click on the panel, not on itself, and had no "use" of its own later than
+        // the start, 2026-12-15. Not in the start's first moments: the launcher the program was started from closes
+        // then, and the window that was active before it becomes active again without anyone choosing it.)
+        if (m_activated == active && m_activatedAt > start.since.msecsSinceReference() + 400) {
+            return true;
+        }
+        if (!start.serialKnown) {
             return false;
         }
         return qint32(active->lastUsageSerial() - start.serial) > 0; // (serials wrap round: later, not larger)
@@ -1271,7 +1292,9 @@ private:
         // a starting entry in place of the program's icon for seconds after the window was closed (2026-12-14). The
         // pre-screen has been let go just above, so the same request, made for the window with the start's own token,
         // goes through now: it makes the window the active one and ends the start.
-        if (!start->over && waylandServer() && waylandServer()->xdgActivationIntegration() && window->surface()) {
+        // (not when the user has gone to another window meanwhile, unless the pre-screen is in the hand: the request
+        // would take the focus from where the user is; the program's own request, when it comes, is KWin's to judge)
+        if (!start->over && (dragged || unseen || !elsewhere(*start, window)) && waylandServer() && waylandServer()->xdgActivationIntegration() && window->surface()) {
             waylandServer()->xdgActivationIntegration()->activateSurface(window->surface(), token);
             tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(find(window->desktopFileName()) && find(window->desktopFileName())->over));
         }
@@ -1436,6 +1459,17 @@ private:
             w->setProperty("ngContentSettled", true);
             w->addRepaintFull();
         }
+        if (found->opaque && content) {
+            Again again;
+            again.program = found->program;
+            again.since.start();
+            m_again.insert(w, again);
+            QTimer::singleShot(650, this, [this, w] {
+                if (m_again.contains(w)) {
+                    w->addRepaintFull(); // (a frame to look at it in)
+                }
+            });
+        }
         const auto onReady = found->onReady;
         const qint64 waited = found->since.elapsed();
         onReady(content, waited, found->sameSince >= 0 ? found->cover : 16);
@@ -1555,7 +1589,7 @@ private:
 public:
     bool isActive() const override
     {
-        return !m_held.isEmpty() || !m_looking.isEmpty() || m_film.running || !m_growing.isEmpty();
+        return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty();
     }
 
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
@@ -1725,6 +1759,22 @@ public:
                 }
             });
         }
+        // A program remembered as opaque was shown at its first look: looked at once more a little later, and
+        // forgotten as such if its window is glass by then. Kontact was taken for opaque once and from then on came
+        // up at its first frame, a solid one, a tenth of a second before it turned into glass: nothing looked at it
+        // again to find out (2026-12-15).
+        for (auto it = m_again.begin(); it != m_again.end();) {
+            if (it->since.elapsed() < 600) {
+                ++it;
+                continue;
+            }
+            const Look later = look(it.key());
+            if (later.seen && later.cover < 14 && !it->program.isEmpty()) {
+                m_places.remove(QStringLiteral("Opaque/") + it->program);
+                tell(QStringLiteral("%1: its window is glass after all (it hides %2/16): no longer taken for opaque").arg(it->program).arg(later.cover));
+            }
+            it = m_again.erase(it);
+        }
         // (with the looks being kept: the windows go on being looked at for three seconds after they were shown)
         for (auto it = m_looking.begin(); it != m_looking.end();) {
             if (it->elapsed() > 3000) {
@@ -1832,6 +1882,13 @@ private:
     QHash<EffectWindow *, Growing> m_growing; // pre-screens of the kind "grow" that are still growing
     Film m_film; // (a debugging aid: see show())
     QHash<EffectWindow *, QElapsedTimer> m_looking; // (a debugging aid: see look())
+    struct Again {
+        QString program;
+        QElapsedTimer since;
+    };
+    QPointer<Window> m_activated; // the window that last became the active one, and when (ms of the monotonic clock)
+    qint64 m_activatedAt = 0;
+    QHash<EffectWindow *, Again> m_again; // shown as opaque, by what is remembered: to be looked at once more
     QHash<EffectWindow *, Held> m_held; // programs' windows held back until they have something to show
     QSettings m_places;
     bool m_bouncing = false; // KWin's own start feedback was on when this effect came
