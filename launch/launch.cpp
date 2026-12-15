@@ -68,7 +68,9 @@ namespace
 // What the settings choose (breezengrc, group Launch; Breeze NG's settings, page "Program start"). Read when the
 // effect comes, at every start of a program, and when KWin tells this effect to (reconfigureEffect).
 //   Feedback        prescreen (the pre-screen), bounce (KWin's own icon by the pointer), none
-//   Shimmer         the light running over the pre-screen's shapes
+//   Style           what moves on the pre-screen: shimmer, pulse, build, line, wave, aurora, still (see
+//                   PreScreen::paintEvent);
+//                   Shimmer=false, the older switch, is still read as "still"
 //   Delay           ms before the pre-screen shows (a program quicker than that has none); NG_LAUNCH_DELAY wins
 //   Dissolve        instant, quick, soft: how the pre-screen gives way to the window
 //   RememberPlaces  the pre-screen comes where the program's window last was, and as large
@@ -77,7 +79,8 @@ namespace
 struct Chosen {
     enum Feedback { PreScreenShown, Bounce, Nothing };
     Feedback feedback = PreScreenShown;
-    bool shimmer = true;
+    enum Style { Shimmer, Pulse, Build, Line, Wave, Aurora, Still };
+    Style style = Shimmer;
     int delay = 150;
     int dissolve = 180;
     bool remember = true;
@@ -92,7 +95,11 @@ void readChosen()
     const KConfigGroup group = file->group(QStringLiteral("Launch"));
     const QString feedback = group.readEntry("Feedback", QStringLiteral("prescreen"));
     s_chosen.feedback = feedback == QLatin1String("bounce") ? Chosen::Bounce : feedback == QLatin1String("none") ? Chosen::Nothing : Chosen::PreScreenShown;
-    s_chosen.shimmer = group.readEntry("Shimmer", true);
+    // (Style; without it the older key Shimmer, a switch: off is "still")
+    const QString style = group.readEntry("Style", group.readEntry("Shimmer", true) ? QStringLiteral("shimmer") : QStringLiteral("still"));
+    s_chosen.style = style == QLatin1String("pulse") ? Chosen::Pulse : style == QLatin1String("build") ? Chosen::Build : style == QLatin1String("line") ? Chosen::Line
+        : style == QLatin1String("wave") ? Chosen::Wave : style == QLatin1String("aurora") ? Chosen::Aurora
+        : style == QLatin1String("still") ? Chosen::Still : Chosen::Shimmer;
     s_chosen.delay = qEnvironmentVariableIsSet("NG_LAUNCH_DELAY") ? qEnvironmentVariableIntValue("NG_LAUNCH_DELAY") : qBound(0, group.readEntry("Delay", 150), 2000);
     const QString dissolve = group.readEntry("Dissolve", QStringLiteral("quick"));
     s_chosen.dissolve = dissolve == QLatin1String("instant") ? 1 : dissolve == QLatin1String("soft") ? 320 : 180;
@@ -189,7 +196,7 @@ public:
         QObject::connect(&m_sweep, &QTimer::timeout, this, [this] {
             update();
         });
-        if (s_chosen.shimmer) { // (without it the pre-screen is a still picture)
+        if (s_chosen.style != Chosen::Still) { // (a still picture needs no clock)
             m_sweep.start();
         }
     }
@@ -225,7 +232,17 @@ protected:
             painter.fillRect(sheetRect, sheet);
         } else {
             painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            painter.drawImage(sheetRect, m_glass, QRectF(m_glass.rect()));
+            if (s_chosen.style == Chosen::Aurora) {
+                // (the picture of the glass a little larger than the sheet, moved round slowly: its lights drift in
+                // the corners. A turn takes fourteen seconds; the picture is never made again for it)
+                const qreal turn = m_clock.elapsed() / 14000.0 * 2.0 * M_PI;
+                const qreal grow = 0.07 + 0.03 * std::sin(turn * 0.5);
+                QRectF moved = sheetRect.adjusted(-sheetRect.width() * grow, -sheetRect.height() * grow, sheetRect.width() * grow, sheetRect.height() * grow);
+                moved.translate(sheetRect.width() * 0.05 * std::sin(turn), sheetRect.height() * 0.04 * std::cos(turn));
+                painter.drawImage(moved, m_glass, QRectF(m_glass.rect()));
+            } else {
+                painter.drawImage(sheetRect, m_glass, QRectF(m_glass.rect()));
+            }
         }
         if (m_bare) {
             painter.setPen(QPen(faded(m_dark ? 0.14 : 0.10), 1));
@@ -313,18 +330,61 @@ protected:
             blocks.append({QRectF(body.left(), body.top() + 36 + gap, body.width(), body.height() - 36 - gap), 10});
             break;
         }
+        // The shapes, and what moves while the program loads (the settings' Style):
+        //   shimmer  a light runs over the shapes, left to right, every 1.3 s
+        //   pulse    the shapes breathe, lighter and fainter, every 1.8 s
+        //   build    the shapes come one after the other, each rising a little into its place, then breathe faintly
+        //   line     the shapes are still; a line of the accent runs under the title, as a progress bar with no end
+        //   wave     the shapes light up in turn, one after the other, round and round
+        //   aurora   the shapes are still; the lights of the glass drift slowly (see where the glass is drawn)
+        //   still    nothing moves
+        const qreal base = m_dark ? 0.09 : 0.07;
+        const qint64 now = m_clock.elapsed();
         painter.setPen(Qt::NoPen);
-        painter.setBrush(faded(m_dark ? 0.09 : 0.07));
         QPainterPath shapes;
-        for (const auto &block : std::as_const(blocks)) {
-            painter.drawRoundedRect(block.first, block.second, block.second);
-            shapes.addRoundedRect(block.first, block.second, block.second);
+        for (int i = 0; i < blocks.size(); ++i) {
+            QRectF rect = blocks.at(i).first;
+            const qreal round = blocks.at(i).second;
+            qreal alpha = base;
+            if (s_chosen.style == Chosen::Pulse) {
+                alpha = base * (0.70 + 0.45 * (0.5 + 0.5 * std::sin(now / 1800.0 * 2.0 * M_PI)));
+            } else if (s_chosen.style == Chosen::Build) {
+                // (all of them within 0.9 s, however many there are; each takes a quarter of a second to come)
+                const qreal step = qMin(70.0, 900.0 / qMax(1, int(blocks.size())));
+                const qreal t = qBound(0.0, (now - i * step) / 240.0, 1.0);
+                const qreal eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                const qreal built = blocks.size() * step + 240.0;
+                alpha = base * eased * (now > built ? 0.88 + 0.24 * (0.5 + 0.5 * std::sin((now - built) / 2200.0 * 2.0 * M_PI - M_PI / 2.0)) : 1.0);
+                rect.translate(0, (1.0 - eased) * 8.0);
+            } else if (s_chosen.style == Chosen::Wave) {
+                // (each shape a tenth of a second after the one before; lit for half of a turn of 1.8 s)
+                const qreal t = ((now + 1800 * 16 - i * 110) % 1800) / 1800.0;
+                alpha = base * (1.0 + 1.3 * (t < 0.5 ? std::sin(t / 0.5 * M_PI) : 0.0));
+            }
+            if (alpha <= 0.001) {
+                continue;
+            }
+            painter.setBrush(faded(alpha));
+            painter.drawRoundedRect(rect, round, round);
+            shapes.addRoundedRect(rect, round, round);
         }
-        if (!s_chosen.shimmer) {
+        if (s_chosen.style == Chosen::Line) {
+            // (a track across the sheet under the title, and on it a stretch of the accent that crosses it, growing
+            // and shrinking as it goes, every 1.4 s)
+            const QRectF track(body.left(), top - 1, body.width(), 3);
+            painter.setBrush(faded(m_dark ? 0.10 : 0.08));
+            painter.drawRoundedRect(track, 1.5, 1.5);
+            const qreal phase = (now % 1400) / 1400.0;
+            const qreal head = qMin(1.0, phase * 1.5), tail = qMax(0.0, phase * 1.5 - 0.5);
+            QColor accent = m_highlight;
+            accent.setAlphaF(0.90);
+            painter.setBrush(accent);
+            painter.drawRoundedRect(QRectF(track.left() + track.width() * tail, track.top(), track.width() * (head - tail), track.height()), 1.5, 1.5);
+        }
+        if (s_chosen.style != Chosen::Shimmer) {
             return;
         }
-        // a light running over the shapes, left to right, every 1.3 s
-        const qreal phase = (m_clock.elapsed() % 1300) / 1300.0;
+        const qreal phase = (now % 1300) / 1300.0;
         const qreal band = width() * 0.45, x = -band + phase * (width() + band);
         QLinearGradient light(x, 0, x + band, 0);
         light.setColorAt(0.0, faded(0.0));
