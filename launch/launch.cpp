@@ -79,6 +79,9 @@ namespace
 //                   the program's icon and name), outline (a nearly empty sheet with a line round it), tile (a small
 //                   card where the window will be), grow (as splash, growing from where the program was started),
 //                   discreet (no window: a small pill at the top of the screen). Anything else is skeleton.
+//   Entrance        how the pre-screen comes: fade (it fades in where the window will be), zoom (it also grows out of
+//                   the point where the program was started, the icon that was clicked, as the kind "grow" does:
+//                   for every kind that is a window; asked for 2026-12-15)
 //   Style           what moves on the pre-screen: shimmer, pulse, build, line, wave, aurora, still (see
 //                   PreScreen::paintEvent);
 //                   Shimmer=false, the older switch, is still read as "still"
@@ -99,6 +102,7 @@ struct Chosen {
     int dissolve = 180;
     bool remember = true;
     bool wait = true;
+    bool zoom = false; // Entrance=zoom: every pre-screen comes out of the point where the program was started
     QStringList exclude;
     bool glass = false;
 };
@@ -123,6 +127,7 @@ void readChosen()
     s_chosen.dissolve = dissolve == QLatin1String("instant") ? 1 : dissolve == QLatin1String("soft") ? 320 : 180;
     s_chosen.remember = group.readEntry("RememberPlaces", true);
     s_chosen.wait = group.readEntry("WaitForContent", true);
+    s_chosen.zoom = group.readEntry("Entrance", QStringLiteral("fade")) == QLatin1String("zoom");
     s_chosen.exclude = group.readEntry("Exclude", QStringList());
     s_chosen.glass = file->group(QStringLiteral("Common")).readEntry("Variant", QString()) == QLatin1String("Aurora");
 }
@@ -1208,9 +1213,12 @@ private:
         dress(start, window);
         window->setOpacity(0.0);
         fade(window, 0.0, 1.0, 140);
-        if (start->kind == Chosen::Grow) {
+        if (start->kind == Chosen::Grow || (s_chosen.zoom && start->kind != Chosen::Tile)) {
             // (it comes out of the point where the program was started, while it fades in: see paintWindow())
             if (EffectWindow *effect = window->effectWindow()) {
+                // (what is behind it is blurred while it grows too: the blur leaves a window painted smaller than it
+                // is alone, unless asked; the glass was clear for the quarter of a second, then frosted at a stroke)
+                effect->setData(WindowForceBlurRole, true);
                 Growing growing;
                 growing.from = start->from;
                 growing.since.start();
