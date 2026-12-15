@@ -79,6 +79,7 @@ namespace
 //   RememberPlaces  the pre-screen comes where the program's window last was, and as large
 //   WaitForContent  the window is held back until it has drawn something
 //   Exclude         programs (desktop file names) that get no pre-screen
+// and, from the look's own group (Common): whether the look is Aurora, whose windows are glass (see paintScreen)
 struct Chosen {
     enum Feedback { PreScreenShown, Bounce, Nothing };
     Feedback feedback = PreScreenShown;
@@ -89,6 +90,7 @@ struct Chosen {
     bool remember = true;
     bool wait = true;
     QStringList exclude;
+    bool glass = false;
 };
 Chosen s_chosen;
 void readChosen()
@@ -109,6 +111,7 @@ void readChosen()
     s_chosen.remember = group.readEntry("RememberPlaces", true);
     s_chosen.wait = group.readEntry("WaitForContent", true);
     s_chosen.exclude = group.readEntry("Exclude", QStringList());
+    s_chosen.glass = file->group(QStringLiteral("Common")).readEntry("Variant", QString()) == QLatin1String("Aurora");
 }
 const int Longest = 15000; // ms a pre-screen is up at most, however the start goes
 const int OpaqueWait = 300; // ms a wholly opaque window is given to turn into the look's glass (see paintScreen)
@@ -1339,7 +1342,10 @@ public:
             // for about a quarter of a second they are a dark opaque sheet, long enough to pass for a settled look.
             // A window that hides the desktop wholly is given that long to turn into glass; one that stays opaque
             // is a program that does not follow the look, and is shown as it is.)
-            static const bool glassLook = KSharedConfig::openConfig(QStringLiteral("breezengrc"))->group(QStringLiteral("Common")).readEntry("Variant", QString()) == QLatin1String("Aurora");
+            // (Whether the look is Aurora is read with the other settings, at every start. It was read once here and
+            // kept for as long as KWin ran: after a change of look the wait went on, or never came; review of
+            // 2026-12-15.)
+            const bool glassLook = s_chosen.glass;
             // (A program whose window stayed opaque is remembered, and the next time its window is shown at its first
             // look with something in it: waited for as the others, Konsole came up most of a second after its start,
             // where it used to be there at once, 2026-12-15. Seen as glass one day, it is forgotten again.)
