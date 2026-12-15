@@ -1906,6 +1906,31 @@ public:
                 data.translate(now.x() - frame.width() * scale / 2 - frame.x(), now.y() - frame.height() * scale / 2 - frame.y());
             }
         }
+        // A pre-screen's shadow is not painted over a window that belongs above the pre-screen (a panel, the panel's
+        // menu, a popup): only the shadow, the part outside the pre-screen's own frame. Inside the frame such a
+        // window is painted again over the pre-screen: see paintOver().
+        for (const Start &start : std::as_const(m_starts)) {
+            Window *screen = windowOf(start);
+            if (!screen || screen->effectWindow() != w || start.kind == Chosen::Discreet) {
+                continue;
+            }
+            Region cut;
+            const RectF reach = w->expandedGeometry();
+            const QList<EffectWindow *> order = effects->stackingOrder();
+            for (EffectWindow *other : order) {
+                if (standsAbove(start, w, other)) {
+                    const RectF strip = reach.intersected(other->frameGeometry());
+                    if (!strip.isEmpty()) {
+                        cut = cut.united(viewport.mapToDeviceCoordinatesAligned(strip));
+                    }
+                }
+            }
+            if (!cut.isEmpty()) {
+                cut = cut.subtracted(viewport.mapToDeviceCoordinatesAligned(screen->frameGeometry()));
+                return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion.subtracted(cut), data);
+            }
+            break;
+        }
         return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
     }
 
@@ -1915,6 +1940,17 @@ public:
     // over them. There is no saying to KWin which layer such a window is in. So, after the screen is painted, the
     // windows a program's window would be under are painted again where a pre-screen covers them: the panels, the
     // menus and popups, the notifications, the windows kept above, and the window the user went to after the start.
+    // whether a window belongs above a start's pre-screen (see paintOver())
+    bool standsAbove(const Start &start, EffectWindow *shown, EffectWindow *w) const
+    {
+        if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()) {
+            return false;
+        }
+        return w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
+            || w->isComboBox() || w->isNotification() || w->isCriticalNotification() || w->isOnScreenDisplay() || w->keepAbove()
+            || (w->window() == workspace()->activeWindow() && w->window() != start.window && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, start.window));
+    }
+
     void paintOver(const RenderTarget &renderTarget, const RenderViewport &viewport)
     {
         if (m_starts.isEmpty()) {
@@ -1927,26 +1963,19 @@ public:
             if (!shown || shown->isDeleted() || start.kind == Chosen::Discreet) {
                 continue; // (the pill of "discreet" is meant to be above everything)
             }
-            const RectF covered = shown->expandedGeometry(); // (with its shadow: that too lies over what is under)
+            // (Where the pre-screen itself is, not its shadow. Under the shadow the window was painted a second time
+            // over itself with only the shadow between: on the panel's menu, a paler rectangle as wide as the shadow
+            // beside the pre-screen, that is not there (his screenshot, 2026-12-15). The shadow is not painted over
+            // such a window in the first place: see paintWindow().)
+            const RectF covered = screen->frameGeometry();
             for (EffectWindow *w : order) {
-                if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()) {
-                    continue;
-                }
-                const bool above = w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
-                    || w->isComboBox() || w->isNotification() || w->isCriticalNotification() || w->isOnScreenDisplay() || w->keepAbove()
-                    || (w->window() == workspace()->activeWindow() && w->window() != start.window && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, start.window));
+                const bool above = standsAbove(start, shown, w);
                 // (not the start's own window: once it had come and was the active one it counted as "another window
                 // the user went to", and was painted a second time over itself for as long as the pre-screen lasted:
                 // a denser, greyer glass, and a jump of 8 levels of 255 when the pre-screen went; measured in the film)
                 // (a window to work in, not the desktop: a click on the desktop made it the active "window", it was
                 // painted over the whole pre-screen, and only the frame of the pre-screen was left to see, 2026-12-15)
                 if (!above) {
-                    continue;
-                }
-                // (Only a window the pre-screen itself lies over; then the part under its shadow as well. A panel that
-                // only the shadow reached was painted a second time over itself, and was a denser glass there for as
-                // long as the pre-screen was up: seen in the film of a hand-over, 2026-12-15.)
-                if (screen->frameGeometry().intersected(w->frameGeometry()).isEmpty()) {
                     continue;
                 }
                 const RectF both = covered.intersected(w->expandedGeometry());
