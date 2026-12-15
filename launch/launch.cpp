@@ -1359,6 +1359,11 @@ public:
                 }
             }
             if (seen.content && it->opaque && opaqueNow) {
+                // (what was measured goes with it: ready() tells the dissolve how much the window hides, and without
+                // a look kept here it said "wholly", 16, also for a window measured at 14; review of 2026-12-15)
+                it->cover = seen.cover;
+                it->share = seen.share;
+                it->sameSince = now;
                 withContent.append(it.key());
                 continue;
             }
