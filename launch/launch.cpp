@@ -126,6 +126,7 @@ const int Longest = 15000; // ms a pre-screen is up at most, however the start g
 const int OpaqueWait = 300; // ms a wholly opaque window is given to turn into the look's glass (see paintScreen)
 const int Settled = 80; // ms a held window's look has to stay the same before it is shown (a program known to be opaque: not waited for)
 const int HoldLongest = 1500; // ms a program's window is held back at most, waiting for it to show something
+const int GrowTime = 260; // ms a pre-screen of the kind "grow" takes to come out of the point where the program was started
 const int AfterOver = 2500; // ms a pre-screen stays after a start that was told over without a window
 
 // The debugging aids are switched on by hand, with a file or a folder made in $XDG_RUNTIME_DIR/ng-launch (they can be
@@ -607,6 +608,7 @@ public:
             remember(w);
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
+            m_growing.remove(w);
             m_held.remove(w);
             m_looking.remove(w);
         });
@@ -960,6 +962,16 @@ private:
         }
         window->setOpacity(0.0);
         fade(window, 0.0, 1.0, 140);
+        if (start->kind == Chosen::Grow) {
+            // (it comes out of the point where the program was started, while it fades in: see paintWindow())
+            if (EffectWindow *effect = window->effectWindow()) {
+                Growing growing;
+                growing.from = start->from;
+                growing.since.start();
+                m_growing.insert(effect, growing);
+                effects->addRepaintFull();
+            }
+        }
         if (QFileInfo(aid(QStringLiteral("film"))).isDir() && !m_film.running) {
             // (a debugging aid: with that folder there, the top of this place on the screen is kept frame by frame
             // for four seconds, as it is really shown, and written there at the end)
@@ -1405,13 +1417,16 @@ private:
 public:
     bool isActive() const override
     {
-        return !m_held.isEmpty() || !m_looking.isEmpty() || m_film.running;
+        return !m_held.isEmpty() || !m_looking.isEmpty() || m_film.running || !m_growing.isEmpty();
     }
 
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
     {
         if (m_held.contains(w)) {
             data.setTranslucent();
+        }
+        if (m_growing.contains(w)) {
+            data.setTransformed(); // (painted elsewhere and smaller than it is: KWin has to know)
         }
         effects->prePaintWindow(view, w, data);
     }
@@ -1425,6 +1440,25 @@ public:
             }
             data.multiplyOpacity(found->shown);
         }
+        // The kind "grow": for a quarter of a second the pre-screen is painted smaller than it is, from a tenth of
+        // its size at the point where the program was started to its whole size in its place, quickly at first and
+        // slowing down as it gets there. Only the painting: the window itself is in its place from the start. (The
+        // scale is about the window's top left corner; the shift puts the middle of what is painted on the way from
+        // that point to the middle of the window.)
+        const auto growing = m_growing.constFind(w);
+        if (growing != m_growing.constEnd()) {
+            const qreal t = qBound(0.0, growing->since.elapsed() / qreal(GrowTime), 1.0);
+            if (t < 1.0) {
+                const qreal eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                const qreal scale = 0.10 + 0.90 * eased;
+                const RectF frame = w->frameGeometry();
+                const QPointF middle(frame.x() + frame.width() / 2, frame.y() + frame.height() / 2);
+                const QPointF now = growing->from + (middle - growing->from) * eased;
+                data.setXScale(data.xScale() * scale);
+                data.setYScale(data.yScale() * scale);
+                data.translate(now.x() - frame.width() * scale / 2 - frame.x(), now.y() - frame.height() * scale / 2 - frame.y());
+            }
+        }
         return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
     }
 
@@ -1432,6 +1466,19 @@ public:
     {
         if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
             return false;
+        }
+        // (a pre-screen that is growing is painted anew at every frame, the whole screen with it: it is not where its
+        // window is; done growing, it is forgotten here, and one more frame shows it as it is)
+        bool grows = !m_growing.isEmpty();
+        for (auto it = m_growing.begin(); it != m_growing.end();) {
+            if (it->since.elapsed() >= GrowTime) {
+                it = m_growing.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (grows) {
+            effects->addRepaintFull();
         }
         if (m_film.running) {
             const Rect device = viewport.mapToDeviceCoordinatesAligned(m_film.area);
@@ -1639,6 +1686,11 @@ private:
         QElapsedTimer since;
         QList<QPair<qint64, QImage>> frames;
     };
+    struct Growing {
+        QPointF from; // where the program was started
+        QElapsedTimer since;
+    };
+    QHash<EffectWindow *, Growing> m_growing; // pre-screens of the kind "grow" that are still growing
     Film m_film; // (a debugging aid: see show())
     QHash<EffectWindow *, QElapsedTimer> m_looking; // (a debugging aid: see look())
     QHash<EffectWindow *, Held> m_held; // programs' windows held back until they have something to show
