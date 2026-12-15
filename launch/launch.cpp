@@ -23,6 +23,8 @@
 #include <effect/effectwindow.h>
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
+#include <opengl/glshader.h>
+#include <opengl/glshadermanager.h>
 #include <options.h>
 #include <wayland/display.h>
 #include <wayland_server.h>
@@ -32,6 +34,7 @@
 
 #include <KConfigGroup>
 #include <KDecoration3/Decoration>
+#include <KDecoration3/DecorationButton>
 #include <KService>
 #include <KSharedConfig>
 
@@ -704,6 +707,7 @@ public:
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
             m_growing.remove(w);
+            m_unseen.remove(w);
             m_held.remove(w);
             m_looking.remove(w);
             m_again.remove(w);
@@ -1140,6 +1144,9 @@ private:
         const bool bare = (start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool()) || start->kind == Chosen::Outline || small;
         auto *screen = new PreScreen(start->name, start->icon, start->shape, bare, start->kind);
         start->screen = screen;
+        if (const QString title = titleOf(*start); !title.isEmpty() && !bare) {
+            screen->setTitle(title);
+        }
         const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
         screen->resize(small ? QSize(220, 150) : known.isValid() ? known.size() : QSize(900, 600));
         screen->show();
@@ -1195,8 +1202,10 @@ private:
         // is not dimmed made two different glasses of one window. Breeze NG's decoration reads this; others ignore it.)
         if (KDecoration3::Decoration *decoration = window->decoration()) {
             decoration->setProperty("ngShowActive", true);
+            QMetaObject::invokeMethod(decoration, "updateShadow", Qt::DirectConnection); // (the active window's shadow too)
             decoration->update();
         }
+        dress(start, window);
         window->setOpacity(0.0);
         fade(window, 0.0, 1.0, 140);
         if (start->kind == Chosen::Grow) {
@@ -1209,18 +1218,59 @@ private:
                 effects->addRepaintFull();
             }
         }
-        if (QFileInfo(aid(QStringLiteral("film"))).isDir() && !m_film.running) {
+        if (QFileInfo(aid(QStringLiteral("film"))).isDir() && !m_film.running && !QFileInfo::exists(aid(QStringLiteral("film/full")))) {
             // (a debugging aid: with that folder there, the top of this place on the screen is kept frame by frame
             // for four seconds, as it is really shown, and written there at the end)
             m_film.running = true;
             m_film.frames.clear();
             const RectF frame = window->frameGeometry();
             m_film.area = RectF(frame.x() - 10, frame.y() - 10, frame.width() + 20, 190);
+            m_film.length = 4000;
             m_film.since.start();
             effects->addRepaintFull();
         }
         tell(QStringLiteral("%1: pre-screen at %2%3%4")
                  .arg(start->program, rectText(window->frameGeometry()), known.isValid() ? QString() : QStringLiteral(" (no place known)"), start->maximized ? QStringLiteral(" (filling the screen)") : QString()));
+    }
+
+    // The pre-screen's title bar is the one the program's window is going to have, as far as it can be known: the
+    // hand-over is a title bar dissolving into another in the same place, and whatever differs is seen changing.
+    // In the film of a hand-over (Discover, 2026-12-15) three things did: the icon (a window of the compositor's own
+    // shows KWin's, whatever icon its QWindow has), the buttons (such a window cannot be minimized or maximized, and
+    // had the close button only: the other two came up with the window), and the title ("Discover", then "Home —
+    // Discover" written over it).
+    //   the icon: the start's, given to KWin's window itself;
+    //   the buttons: those of a window that can be minimized and maximized are shown (they do nothing here);
+    //   the title: the one the program's window had when it took the pre-screen's place the last two times, when
+    //   it was the same both times (a program that opens a document has another title each time: its name then).
+    void dress(Start *start, Window *window)
+    {
+        struct Open : Window {
+            using Window::setIcon; // (protected in Window: reached through a class of its own that names it)
+        };
+        if (!start->icon.isNull()) {
+            (window->*(&Open::setIcon))(start->icon);
+        }
+        if (KDecoration3::Decoration *decoration = window->decoration()) {
+            const auto buttons = decoration->findChildren<KDecoration3::DecorationButton *>();
+            for (KDecoration3::DecorationButton *button : buttons) {
+                if (button->type() == KDecoration3::DecorationButtonType::Minimize || button->type() == KDecoration3::DecorationButtonType::Maximize) {
+                    button->setVisible(true);
+                }
+            }
+            // (Breeze's and Breeze NG's lay their buttons out when the window changes, not when a button shows:
+            // asked by name; a decoration that has no such thing keeps the buttons where its own layout puts them)
+            QMetaObject::invokeMethod(decoration, "updateButtonsGeometry", Qt::DirectConnection);
+            decoration->update();
+        }
+    }
+    // (the title is given before the pre-screen is shown: KWin takes its window's title when it makes the window)
+    QString titleOf(const Start &start) const
+    {
+        if (start.sure && m_places.value(QStringLiteral("TitleTwice/") + start.program).toBool()) {
+            return m_places.value(QStringLiteral("Title/") + start.program).toString();
+        }
+        return QString();
     }
 
     Window *windowOf(const Start &start) const
@@ -1502,6 +1552,16 @@ private:
                 }
                 return false;
             }();
+            if (arrivedWindow) {
+                // (its title, for the next pre-screen: see dress())
+                for (const Start &known : std::as_const(m_starts)) {
+                    if (known.token == token && !known.program.isEmpty()) {
+                        const QString title = arrivedWindow->captionNormal();
+                        m_places.setValue(QStringLiteral("TitleTwice/") + known.program, title == m_places.value(QStringLiteral("Title/") + known.program).toString());
+                        m_places.setValue(QStringLiteral("Title/") + known.program, title);
+                    }
+                }
+            }
             end(token, QStringLiteral("its window took its place"));
             if (wanted && arrivedWindow && workspace()->activeWindow() != arrivedWindow) {
                 workspace()->activateWindow(arrivedWindow, true);
@@ -1524,6 +1584,16 @@ private:
         // under the pre-screen first, as tried before, the two glasses one on the other were a darker, nearly opaque
         // window for a moment between the pre-screen and the content. The earlier cross-fade flashed because the
         // window was shown too soon, still in its first opaque look: that is what the holding is for.)
+        if (QFileInfo::exists(aid(QStringLiteral("film/full"))) && !m_film.running) {
+            // (a debugging aid: with a file "full" in the folder "film", the film is of the whole place with its
+            // shadow, from this moment, the program's window taking the pre-screen's place, for a second and a half)
+            m_film.running = true;
+            m_film.frames.clear();
+            m_film.area = RectF(place.isValid() ? place : screen->frameGeometry()).adjusted(-70, -70, 70, 70).intersected(workspace()->clientArea(FullScreenArea, window));
+            m_film.length = 1600;
+            m_film.since.start();
+            effects->addRepaintFull();
+        }
         const QPointer<Window> screenWindow(screen);
         const QString program = start->program;
         const bool thin = start->kind == Chosen::Outline; // (its sheet hides far less than the glass: see PreScreen)
@@ -1532,6 +1602,43 @@ private:
                      .arg(program, content ? QStringLiteral("has settled") : QStringLiteral("still shows nothing"))
                      .arg(waited)
                      .arg(cover));
+            // The hand-over is a picture fading over another. What is on the screen with the pre-screen up is kept as
+            // a picture; the pre-screen goes at once and the window is painted whole in its place; the picture is
+            // drawn over it, fading. Every pixel goes in a straight line from what it was to what it is to be:
+            // nothing gets dimmer or denser on the way. (The two windows faded against each other before: a title
+            // bar half gone over one half come let the desktop through, and the icon, the title and the buttons,
+            // the same in both, dimmed and came back; seen in the film of a hand-over, 2026-12-15.)
+            if (screenWindow && !m_shot.wanted && !m_shot.picture && !qEnvironmentVariableIsSet("NG_LAUNCH_NO_SHOT")) {
+                m_shot.wanted = true;
+                m_shot.area = screenWindow->effectWindow() ? screenWindow->effectWindow()->expandedGeometry() : screenWindow->frameGeometry();
+                m_shot.area = m_shot.area.united(w->expandedGeometry()).adjusted(-2, -2, 2, 2).intersected(workspace()->clientArea(FullScreenArea, screenWindow));
+                m_shot.length = s_chosen.dissolve;
+                m_shot.taken = [this, w, screenWindow] {
+                    if (screenWindow && screenWindow->effectWindow()) {
+                        // (not painted from here on, nor what the compositor draws for it, its shadow and the blur
+                        // behind it. Its opacity set to nothing left the window under it darker until it was deleted:
+                        // 8 levels of 255, and a jump when the fade ended, measured in the film)
+                        m_unseen.insert(screenWindow->effectWindow());
+                        screenWindow->effectWindow()->addRepaintFull();
+                    }
+                    release(w);
+                };
+                m_shot.then = finish;
+                m_shot.asked.start();
+                effects->addRepaintFull();
+                // (no frame came to take the picture in: the window is shown all the same)
+                QTimer::singleShot(400, this, [this] {
+                    if (m_shot.wanted) {
+                        m_shot.wanted = false;
+                        const auto taken = m_shot.taken, then = m_shot.then;
+                        m_shot.taken = {};
+                        m_shot.then = {};
+                        taken();
+                        then();
+                    }
+                });
+                return;
+            }
             if (screenWindow) {
                 const qreal ofScreen = qBound(0.10, thin ? 0.18 : sheetAlpha(), 0.98);
                 const qreal ofWindow = qBound(0.10, cover / 16.0, 1.0);
@@ -1754,12 +1861,12 @@ public:
         if (chatty() && QFileInfo::exists(aid(QStringLiteral("film-active")))) {
             return true;
         }
-        return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty();
+        return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty() || m_shot.wanted || m_shot.picture;
     }
 
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
     {
-        if (m_held.contains(w)) {
+        if (m_held.contains(w) || m_unseen.contains(w)) {
             data.setTranslucent();
         }
         if (m_growing.contains(w)) {
@@ -1770,6 +1877,9 @@ public:
 
     bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override
     {
+        if (m_unseen.contains(w)) {
+            return true; // (a pre-screen whose window has taken its place: see take())
+        }
         const auto found = m_held.constFind(w);
         if (found != m_held.constEnd()) {
             if (found->shown <= 0.0) {
@@ -1824,10 +1934,19 @@ public:
                 }
                 const bool above = w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
                     || w->isComboBox() || w->isNotification() || w->isCriticalNotification() || w->isOnScreenDisplay() || w->keepAbove()
-                    || (w->window() == workspace()->activeWindow() && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, nullptr));
+                    || (w->window() == workspace()->activeWindow() && w->window() != start.window && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, start.window));
+                // (not the start's own window: once it had come and was the active one it counted as "another window
+                // the user went to", and was painted a second time over itself for as long as the pre-screen lasted:
+                // a denser, greyer glass, and a jump of 8 levels of 255 when the pre-screen went; measured in the film)
                 // (a window to work in, not the desktop: a click on the desktop made it the active "window", it was
                 // painted over the whole pre-screen, and only the frame of the pre-screen was left to see, 2026-12-15)
                 if (!above) {
+                    continue;
+                }
+                // (Only a window the pre-screen itself lies over; then the part under its shadow as well. A panel that
+                // only the shadow reached was painted a second time over itself, and was a denser glass there for as
+                // long as the pre-screen was up: seen in the film of a hand-over, 2026-12-15.)
+                if (screen->frameGeometry().intersected(w->frameGeometry()).isEmpty()) {
                     continue;
                 }
                 const RectF both = covered.intersected(w->expandedGeometry());
@@ -1842,12 +1961,90 @@ public:
         }
     }
 
+    // The picture of a hand-over: taken from what has just been painted, then drawn over it, fading (see take()).
+    void shot(const RenderTarget &renderTarget, const RenderViewport &viewport)
+    {
+        if (!m_shot.wanted && !m_shot.picture) {
+            return;
+        }
+        const Rect device = viewport.mapToDeviceCoordinatesAligned(m_shot.area);
+        const QSize whole = renderTarget.size();
+        const bool inside = device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
+            && device.y() + device.height() <= whole.height();
+        if (m_shot.wanted) {
+            if (!inside) {
+                return; // (another screen's painting, or a place that is on none: the timer in take() shows the window)
+            }
+            // (kept without its alpha: what is on the screen hides what is under it wholly. Rows as in the film.)
+            QImage frame(device.width(), device.height(), QImage::Format_RGBX8888);
+            if (frame.isNull()) {
+                return;
+            }
+            glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits());
+            m_shot.picture = GLTexture::upload(frame);
+            m_shot.wanted = false;
+            if (!m_shot.picture) {
+                const auto taken = m_shot.taken, then = m_shot.then;
+                m_shot.taken = {};
+                m_shot.then = {};
+                QTimer::singleShot(0, this, [taken, then] {
+                    taken();
+                    then();
+                });
+                return;
+            }
+            m_shot.picture->setFilter(GL_NEAREST);
+            m_shot.since.start();
+            const auto taken = m_shot.taken;
+            m_shot.taken = {};
+            QTimer::singleShot(0, this, [taken] {
+                taken();
+                effects->addRepaintFull();
+            });
+            return; // (this frame shows the pre-screen itself)
+        }
+        qreal t = m_shot.length <= 1 ? 1.0 : qBound(0.0, m_shot.since.elapsed() / qreal(m_shot.length), 1.0);
+        if (m_shot.taken) {
+            t = 0.0; // (not reached: the pre-screen is still there)
+        }
+        if (t >= 1.0) {
+            m_shot.picture.reset();
+            const auto then = m_shot.then;
+            m_shot.then = {};
+            QTimer::singleShot(0, this, [then] {
+                if (then) {
+                    then();
+                }
+                effects->addRepaintFull();
+            });
+            return;
+        }
+        if (inside) {
+            const qreal eased = t * t * (3.0 - 2.0 * t);
+            const float left = float(1.0 - eased);
+            ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
+            QMatrix4x4 mvp = viewport.projectionMatrix();
+            mvp.translate(device.x(), device.y());
+            binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
+            binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(left, left, left, left));
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            m_shot.picture->render(QSizeF(device.width(), device.height()));
+            glDisable(GL_BLEND);
+        }
+        // (a frame at every refresh while it fades; asked a moment later, as for the film)
+        QTimer::singleShot(0, this, [] {
+            effects->addRepaintFull();
+        });
+    }
+
     bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override
     {
         if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
             return false;
         }
         paintOver(renderTarget, viewport);
+        shot(renderTarget, viewport);
         // (a pre-screen that is growing is painted anew at every frame, the whole screen with it: it is not where its
         // window is; done growing, it is forgotten here, and one more frame shows it as it is)
         bool grows = !m_growing.isEmpty();
@@ -1870,6 +2067,7 @@ public:
                 m_film.running = true;
                 m_film.frames.clear();
                 m_film.area = RectF(frame.x() - 10, frame.y() - 10, frame.width() + 20, 190);
+                m_film.length = 4000;
                 m_film.since.start();
             }
         }
@@ -1882,7 +2080,7 @@ public:
             const Rect device = viewport.mapToDeviceCoordinatesAligned(m_film.area);
             const QSize whole = renderTarget.size();
             if (device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
-                && device.y() + device.height() <= whole.height() && m_film.frames.size() < 400) {
+                && device.y() + device.height() <= whole.height() && m_film.frames.size() < (m_film.length < 4000 ? 130 : 400)) {
                 QImage frame(device.width(), device.height(), QImage::Format_RGBA8888);
                 // (Read with the rectangle's top as it is and kept without turning it over. OpenGL counts rows from
                 // the bottom, and the review of 2026-12-15 took this for the wrong strip, upside down; the films kept
@@ -1893,7 +2091,7 @@ public:
                     m_film.frames.append({m_film.since.elapsed(), frame});
                 }
             }
-            if (m_film.since.elapsed() > 4000) {
+            if (m_film.since.elapsed() > m_film.length) {
                 m_film.running = false;
                 int number = 0;
                 for (const auto &frame : std::as_const(m_film.frames)) {
@@ -2100,6 +2298,7 @@ private:
         RectF area;
         QElapsedTimer since;
         QList<QPair<qint64, QImage>> frames;
+        int length = 4000; // ms
     };
     struct Growing {
         QPointF from; // where the program was started
@@ -2107,6 +2306,18 @@ private:
     };
     QHash<EffectWindow *, Growing> m_growing; // pre-screens of the kind "grow" that are still growing
     Film m_film; // (a debugging aid: see show())
+    struct Shot {
+        bool wanted = false; // to be taken at the next painting of the screen
+        RectF area;
+        std::unique_ptr<GLTexture> picture;
+        int length = 180;
+        QElapsedTimer asked;
+        QElapsedTimer since;
+        std::function<void()> taken; // once the picture is there: the pre-screen goes, the window is painted
+        std::function<void()> then; // once it has faded
+    };
+    QSet<EffectWindow *> m_unseen; // pre-screens no longer painted, until they are deleted
+    Shot m_shot; // the hand-over of a pre-screen to its window: see take()
     QHash<EffectWindow *, QElapsedTimer> m_looking; // (a debugging aid: see look())
     struct Again {
         QString program;
