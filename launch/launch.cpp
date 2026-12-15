@@ -1303,6 +1303,10 @@ public:
             if (device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
                 && device.y() + device.height() <= whole.height() && m_film.frames.size() < 400) {
                 QImage frame(device.width(), device.height(), QImage::Format_RGBA8888);
+                // (Read with the rectangle's top as it is and kept without turning it over. OpenGL counts rows from
+                // the bottom, and the review of 2026-12-15 took this for the wrong strip, upside down; the films kept
+                // on the workstation showed the right strip the right way up, so what KWin paints the screen into
+                // there has its top row first. Not tried on a turned screen or on another kind of output.)
                 if (!frame.isNull()) { // (no memory for it: this frame is not kept)
                     glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits()); // (the screen is kept top row first)
                     m_film.frames.append({m_film.since.elapsed(), frame});
