@@ -544,16 +544,22 @@ public:
             const Start gone = m_starts.takeFirst();
             delete gone.screen;
         }
-        if (m_bouncing) {
-            QTimer::singleShot(0, effects, [] {
+        // KWin's bouncing icon is left as it was found, on or off. (Only "on" was given back: with "bounce" chosen
+        // on a system where it was off, this effect loaded it and left it loaded behind itself; review of 2026-12-15.)
+        const bool was = m_bouncing;
+        QTimer::singleShot(0, effects, [was] {
+            const bool is = effects->isEffectLoaded(QStringLiteral("startupfeedback"));
+            if (was && !is) {
                 effects->loadEffect(QStringLiteral("startupfeedback"));
-            });
-        }
+            } else if (!was && is) {
+                effects->unloadEffect(QStringLiteral("startupfeedback"));
+            }
+        });
     }
 
 private:
     // KWin's own sign of a start, the icon bouncing by the pointer: there only when the settings choose it. (Not
-    // beside the pre-screen, which is the sign itself; it is given back as it was when this effect goes.)
+    // beside the pre-screen, which is the sign itself; it is given back as it was when this effect goes, loaded or not.)
     void bounce()
     {
         const bool loaded = effects->isEffectLoaded(QStringLiteral("startupfeedback"));
