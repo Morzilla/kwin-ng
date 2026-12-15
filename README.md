@@ -1,0 +1,74 @@
+# KWin NG
+
+Two effects for KWin (Plasma 6, Wayland), part of the [NG desktop](https://github.com/Morzilla/breeze-ng):
+
+- **NG Launch** — when a program starts, a *pre-screen* opens at once where the program's window was the last
+  time, with the same size and the look of its window. It is a real window of the compositor: it can be moved,
+  resized or closed while the program loads, and the program's window takes its place when it has drawn its
+  content. It replaces the icon that bounces beside the pointer.
+- **NG Title Tone** — the title bar continues the top of the window: programs that paint their own colours
+  (Slack, VS Code, Elisa, a video player) no longer sit under a title bar of another colour.
+
+Both are C++ plugins of KWin. **They are tied to the exact KWin version they were built for** and must be built
+again after every update of KWin.
+
+## What each one needs
+
+| Effect | Works with | Notes |
+|---|---|---|
+| NG Launch | any window decoration | with Breeze NG Aurora the pre-screen has the glass and the lights of the windows |
+| NG Title Tone | the Breeze NG window decoration | the effect hands the colours to the decoration, which draws them; other decorations ignore them |
+
+## Install
+
+The easiest way is the installer of the NG desktop, which builds this for the KWin you have, puts it in your home
+folder and takes it out of the way when KWin changes version:
+
+```sh
+git clone https://github.com/Morzilla/breeze-ng
+breeze-ng/ng/install-desktop.sh --only kwin
+```
+
+By hand:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build
+sudo cmake --install build
+```
+
+The development files of KWin, KDecoration, epoxy, Qt 6 and KDE Frameworks 6 are needed (Fedora: `kwin-devel
+kdecoration-devel libepoxy-devel libdrm-devel wayland-devel vulkan-loader-devel qt6-qtdeclarative-devel
+kf6-kconfig-devel kf6-kcoreaddons-devel kf6-kservice-devel kf6-kwindowsystem-devel`).
+
+Log out and in, then switch them on or off in *System Settings › Window Management › Desktop Effects*, or in the
+settings of Breeze NG (*Desktop*).
+
+## Settings
+
+NG Launch reads `~/.config/breezengrc`, group `Launch` (the page *Program start* of Breeze NG's settings writes
+it):
+
+| Key | Values | Default | |
+|---|---|---|---|
+| `Feedback` | `prescreen`, `bounce`, `none` | `prescreen` | the pre-screen, KWin's bouncing icon, or nothing |
+| `Shimmer` | bool | `true` | the light that runs over the pre-screen |
+| `Delay` | ms | `150` | a program quicker than this gets no pre-screen |
+| `Dissolve` | `instant`, `quick`, `soft` | `quick` | how the pre-screen gives way to the window |
+| `RememberPlaces` | bool | `true` | the pre-screen comes where the window last was |
+| `WaitForContent` | bool | `true` | the window is held back until it has drawn something |
+| `Exclude` | list of desktop file names | empty | programs without a pre-screen |
+
+What it learns about each program (place, size, whether its window is opaque, how long it takes) is kept in
+`~/.config/ng-launch/places.conf`.
+
+NG Title Tone has one switch, `TitleTone` in group `Common` of the same file.
+
+## When something is wrong
+
+`touch /tmp/ng-launch-debug` (or `/tmp/ng-titletone-debug`) makes the effect tell what it does in the journal
+(`journalctl --user -f | grep ng_`); remove the file to stop. Please open an issue with those lines.
+
+## Licence
+
+GPL-2.0-or-later; `common/auroralights.h` is LGPL-2.0-or-later.
