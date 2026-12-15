@@ -113,8 +113,17 @@ void TitleToneEffect::watch(EffectWindow *window)
     connect(window, &EffectWindow::windowDecorationChanged, this, [this](EffectWindow *changed) {
         auto found = m_windows.find(changed);
         if (found != m_windows.end()) {
-            found->told = false; // a new decoration knows nothing yet
-            found->tone = QImage();
+            // A new decoration knows nothing yet: it is told at once what the old one had been told, the top of the
+            // window being what it was. (What had been told was forgotten here instead, for the next reading to tell
+            // it anew. But a window taken as moving is told nothing while its readings agree, until ten of them
+            // have, some six seconds: for that long the new decoration had no tone, where the old one had the dark
+            // bar; review of 2026-12-15.) The readings go on as they were.
+            if (found->told && !changed->isDeleted() && changed->decoration()) {
+                changed->decoration()->setProperty("ngTopTone", found->tone);
+            } else {
+                found->told = false; // (no decoration now, or nothing told yet)
+                found->tone = QImage();
+            }
             want(changed);
         }
     });
