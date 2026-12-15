@@ -9,7 +9,8 @@
 // same moment: to the eye the window was there from the start and then filled in.
 //
 // What a start is and whose it is: KWin tells its effects the start's token and the program's icon (startupAdded), not
-// its name; the program is found from the icon among the installed ones.
+// its name; the program is found from the icon among the installed ones. Several programs can name one icon: see
+// started() for what is done then.
 // The places are kept in the same file as the first NG Launch's (~/.config/ng-launch/places.conf).
 //
 // NG_LAUNCH_DEBUG=1 (or a file $XDG_RUNTIME_DIR/ng-launch/debug) tells what it does; NG_LAUNCH_TRIAL=program opens that
@@ -573,6 +574,8 @@ private:
     struct Start {
         QString token;
         QString program; // the desktop file's name, as windows tell it
+        QStringList alike; // all the programs that name the start's icon, when they are several: it may be any of them
+        bool sure = true; // "program" is the one that is starting, not a guess among those (see started())
         QString name;
         QIcon icon;
         QPointer<PreScreen> screen;
@@ -590,33 +593,34 @@ private:
 
     // ---- whose start
 
-    // the program an icon stands for: the installed program that names it (one of those we know a place of, if several do)
-    static KService::Ptr programOf(const QIcon &icon, const QSettings &places)
+    // the programs an icon stands for: the installed programs that name it (which of them is starting: see started())
+    static KService::List programsOf(const QIcon &icon)
     {
+        KService::List found;
         const QString name = icon.name();
         if (name.isEmpty()) {
-            return {};
+            return found;
         }
-        KService::Ptr found;
         const KService::List all = KService::allServices();
         for (const KService::Ptr &service : all) {
-            if (service->icon() != name || service->noDisplay()) {
-                continue;
-            }
-            if (places.contains(service->desktopEntryName())) {
-                return service;
-            }
-            if (!found) {
-                found = service;
+            if (service->icon() == name && !service->noDisplay()) {
+                found.append(service);
             }
         }
         return found;
     }
 
+    // the start a window of that program belongs to: the start of the program, or of one that has the same icon (the
+    // start may have been that one's: see started())
     Start *find(const QString &program)
     {
         for (Start &start : m_starts) {
             if (start.program.compare(program, Qt::CaseInsensitive) == 0) {
+                return &start;
+            }
+        }
+        for (Start &start : m_starts) {
+            if (start.alike.contains(program, Qt::CaseInsensitive)) {
                 return &start;
             }
         }
@@ -648,26 +652,73 @@ private:
         readChosen();
         m_places.sync();
         bounce();
-        const KService::Ptr service = programOf(icon, m_places);
-        if (!service) {
+        const KService::List named = programsOf(icon);
+        if (named.isEmpty()) {
             tell(QStringLiteral("a start with the icon \"%1\": no program found for it").arg(icon.name()));
             return;
         }
+        // Which program it is. The icon is all that KWin tells an effect of a start (the application's name stays
+        // inside KWin's handling of the start: nothing an effect can ask, KWin 6.8), and several installed programs
+        // can name the same icon. The first of them with a remembered place used to be taken for the one starting:
+        // the other then came up as that one, with its name, place and exclusion, and its window was not known for
+        // the start's when it came (review of 2026-12-15). Now:
+        //   one program names the icon: it is that one;
+        //   several do, and only one of them has ever had a window here: taken for that one, the likeliest;
+        //   otherwise it is not known which: the pre-screen is a plain one, of the default size where KWin places
+        //   it, with the name only if they all have the same, and nothing remembered of any of them is used.
+        // In every case the window of any of them is the start's when it comes (see find() and arrived()), and a
+        // program that the settings exclude gets no pre-screen also when it is only one of the possible ones: an
+        // exclusion is something the user asked for, a pre-screen missing for the other program is the smaller harm.
+        KService::Ptr service = named.first();
+        QStringList alike;
+        bool sure = true;
+        bool sameName = true;
+        if (named.size() > 1) {
+            int known = 0;
+            for (const KService::Ptr &one : named) {
+                const QString entry = one->desktopEntryName();
+                alike.append(entry);
+                sameName = sameName && one->name() == named.first()->name();
+                if (m_places.contains(entry) || m_places.contains(QStringLiteral("Bare/") + entry)) {
+                    if (++known == 1) {
+                        service = one;
+                    }
+                }
+            }
+            sure = known == 1;
+            if (!sure) {
+                service = named.first();
+            }
+        }
         const QString program = service->desktopEntryName();
-        if (s_chosen.feedback != Chosen::PreScreenShown || s_chosen.exclude.contains(program, Qt::CaseInsensitive)) {
-            tell(QStringLiteral("%1 is starting: no pre-screen, by the settings").arg(program));
+        bool excluded = s_chosen.exclude.contains(program, Qt::CaseInsensitive);
+        for (const QString &entry : std::as_const(alike)) {
+            excluded = excluded || s_chosen.exclude.contains(entry, Qt::CaseInsensitive);
+        }
+        if (s_chosen.feedback != Chosen::PreScreenShown || excluded) {
+            tell(QStringLiteral("%1 is starting: no pre-screen, by the settings").arg(alike.isEmpty() ? program : alike.join(QStringLiteral(" or "))));
             return;
         }
-        tell(QStringLiteral("%1 is starting").arg(program));
+        if (alike.isEmpty()) {
+            tell(QStringLiteral("%1 is starting").arg(program));
+        } else {
+            tell(QStringLiteral("a start with the icon \"%1\", which %2 name: %3").arg(icon.name(), alike.join(QStringLiteral(", ")), sure ? QStringLiteral("taken for %1, the only one seen here before").arg(program) : QStringLiteral("not known which, a plain pre-screen")));
+        }
         // (a window of it that is open already: the start brings that one forward, or opens another beside it; a
         // pre-screen is for a program that is not there yet)
-        begin(token, program, icon, service->name(), service->categories());
+        Start *start = begin(token, program, icon, service->name(), sure ? service->categories() : QStringList());
+        start->alike = alike;
+        start->sure = sure;
+        if (!sure) {
+            start->name = sameName ? service->name() : QString();
+            start->shape = Shape::Generic;
+        }
         // A program whose window came soon after the moment of the pre-screen the last time would have its
         // pre-screen up for an instant only, a flash before the window (Konsole: there after 260 ms, the pre-screen
         // from 150: a tenth of a second of it, 2026-12-15). For such a program the pre-screen waits a quarter of a
         // second longer than the program took: it shows only if this start is slower than the last, the first after
         // a login for one.
-        const int took = m_places.value(QStringLiteral("Took/") + program, -1).toInt();
+        const int took = sure ? m_places.value(QStringLiteral("Took/") + program, -1).toInt() : -1;
         const int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
         QTimer::singleShot(wait, this, [this, token] {
             tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
@@ -727,10 +778,11 @@ private:
     void show(Start *start)
     {
         // (a program that draws its own title bar, as its last window had no frame of the compositor's: a bare sheet)
-        const bool bare = m_places.value(QStringLiteral("Bare/") + start->program).toBool();
+        // (of a start that may be any of several programs nothing remembered is used: see started())
+        const bool bare = start->sure && m_places.value(QStringLiteral("Bare/") + start->program).toBool();
         auto *screen = new PreScreen(start->name, start->icon, start->shape, bare);
         start->screen = screen;
-        const QRect known = s_chosen.remember ? m_places.value(start->program).toRect() : QRect();
+        const QRect known = (s_chosen.remember && start->sure) ? m_places.value(start->program).toRect() : QRect();
         screen->resize(known.isValid() ? known.size() : QSize(900, 600));
         screen->show();
         Window *window = workspace()->findInternal(screen);
@@ -750,7 +802,7 @@ private:
         // place that hangs out of that room is brought back into it.)
         const RectF area = workspace()->clientArea(MaximizeArea, window);
         const bool fills = known.isValid() && known.width() >= area.width() - 2 && known.height() >= area.height() - 2;
-        if ((s_chosen.remember && m_places.value(QStringLiteral("Maximized/") + start->program).toBool()) || fills) {
+        if ((s_chosen.remember && start->sure && m_places.value(QStringLiteral("Maximized/") + start->program).toBool()) || fills) {
             // (a window of the compositor's own cannot be maximized as a program's can, the request does nothing: it
             // is given the room a maximized window fills)
             start->maximized = true;
@@ -866,6 +918,15 @@ private:
         }
         start->window = window;
         start->windowCame = true;
+        if (start->program.compare(window->desktopFileName(), Qt::CaseInsensitive) != 0) {
+            // (the start of an icon that several programs name, and it was another of them: from here on the start is
+            // that program's, so that what is learnt of this window, how long it took, whether it is opaque, is kept
+            // under its own name)
+            tell(QStringLiteral("%1: the start taken for it was of %2, which has the same icon").arg(start->program, window->desktopFileName()));
+            start->program = window->desktopFileName();
+        }
+        start->alike.clear();
+        start->sure = true;
         // (how long the program took, for the next time: see started())
         m_places.setValue(QStringLiteral("Took/") + start->program, int(start->since.elapsed()));
         const QString token = start->token;
