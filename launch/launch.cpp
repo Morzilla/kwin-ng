@@ -556,7 +556,8 @@ private:
         bool maximized = false; // the pre-screen fills the screen, as the program's window did last time
         Shape shape = Shape::Generic;
 
-        QPointer<Window> waiting; // the program's window, there but kept unseen until the pre-screen is let go (a resize)
+        QPointer<Window> window; // the program's window this start is for: the first that came, and only that one
+        QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
     };
 
@@ -782,6 +783,9 @@ private:
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
             }
+            if (start->window && start->window != window && !start->window->isDeleted()) {
+                return; // (the start has its window already: see arrived())
+            }
             m_early.insert(window);
             connect(window, &QObject::destroyed, this, [this, window] {
                 m_early.remove(window);
@@ -805,6 +809,16 @@ private:
         if (!start) {
             return;
         }
+        // One start is for one window. A program that opens two at once (or a second one while the first is still
+        // held back) had both taken for the start's: the second took the first one's place in "waiting" during a
+        // resize of the pre-screen, and the first, parked unseen with nobody left to show it, stayed invisible (found
+        // reading the code, review of 2026-12-15; not seen happening). The second window is left alone: it opens as
+        // any window does. Should the first be gone before it was shown (a splash), the next one is the start's.
+        if (start->window && start->window != window && !start->window->isDeleted()) {
+            tell(QStringLiteral("%1: another window of it, the start has one already: left alone").arg(start->program));
+            return;
+        }
+        start->window = window;
         start->windowCame = true;
         // (how long the program took, for the next time: see started())
         m_places.setValue(QStringLiteral("Took/") + start->program, int(start->since.elapsed()));
