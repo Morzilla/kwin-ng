@@ -1395,6 +1395,12 @@ private:
             since.start();
             m_looking.insert(w, since);
         }
+        if (content) {
+            // (for NG Title Tone, which reads the top of the window for its title bar: this look is the one to take,
+            // now, without its own waits. See TitleToneEffect::settled)
+            w->setProperty("ngContentSettled", true);
+            w->addRepaintFull();
+        }
         const auto onReady = found->onReady;
         const qint64 waited = found->since.elapsed();
         onReady(content, waited, found->sameSince >= 0 ? found->cover : 16);

@@ -44,11 +44,15 @@ private:
         int calm = 0; // while taken as moving: readings in a row that agreed
         QImage tone;
         bool told = false;
+        bool trusted = false; // NG Launch said the window's look has settled, and the reading made on that was taken
+        bool trustNow = false; // the reading being made is that one
+        qint64 born = 0; // when the window came (ms of m_clock)
     };
     void watch(EffectWindow *window);
     void want(EffectWindow *window);
     void read(EffectWindow *window, Watched &state);
     void tell(EffectWindow *window, Watched &state, const QImage &tone);
+    bool settled(const EffectWindow *window, const Watched &state) const;
 
     QHash<EffectWindow *, Watched> m_windows;
     QElapsedTimer m_clock;

@@ -30,6 +30,14 @@ const int Spread = 20; // a pixel takes the middle value of the 2 * Spread + 1 a
 const qint64 Pause = 600; // ms between two readings of one window
 const qint64 Settle = 350; // ms a new window is left alone before its first reading
 const qint64 Confirm = 220; // ms after which a new reading is read again, to see that it stays
+// A window in its first seconds is read at a quicker pace: it is then that it shows its real top (Elisa comes up as
+// plain glass and lays its coloured header a tenth of a second later), and at the usual pace, a pause of 600 ms and
+// then the confirmation, its title bar kept the theme's colour for most of a second after the header was there
+// (filmed 2026-12-15: header at 1.17 s, bar from 1.9 s). A film that starts at once is still told apart: it does not
+// confirm, whatever the pace.
+const qint64 Young = 4000; // ms a window counts as just opened
+const qint64 YoungPause = 90;
+const qint64 YoungConfirm = 110;
 const bool ChattyByEnvironment = qEnvironmentVariableIsSet("NG_TITLETONE_DEBUG");
 // (the file can be made and removed while KWin runs, whose environment cannot be changed then. It is
 // $XDG_RUNTIME_DIR/ng-titletone/debug: in the user's own runtime folder, as NG Launch's aids are and for the same
@@ -105,6 +113,7 @@ void TitleToneEffect::watch(EffectWindow *window)
     // in its first moments, and what is read is taken only when a second reading agrees (see read())
     Watched fresh;
     fresh.notBefore = m_clock.elapsed() + Settle;
+    fresh.born = m_clock.elapsed();
     m_windows.insert(window, fresh);
     connect(window, &EffectWindow::windowDamaged, this, &TitleToneEffect::want);
     connect(window, &EffectWindow::windowFrameGeometryChanged, this, [this](EffectWindow *changed) {
@@ -147,7 +156,7 @@ bool TitleToneEffect::isActive() const
 {
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
-        if (it->wanted && now >= it->notBefore) {
+        if ((it->wanted && now >= it->notBefore) || settled(it.key(), *it)) {
             return true;
         }
     }
@@ -161,16 +170,30 @@ bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const Render
     }
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
-        if (it->wanted && now >= it->notBefore) {
+        const bool isSettled = settled(it.key(), *it);
+        if ((it->wanted && now >= it->notBefore) || isSettled) {
             it->wanted = false;
-            it->notBefore = now + Pause;
+            it->notBefore = now + (now - it->born < Young ? YoungPause : Pause);
+            it->trustNow = isSettled;
             read(it.key(), *it);
+            if (isSettled) {
+                // (once, whatever the reading came to: a window that cannot be read is not asked again at every frame)
+                it->trusted = true;
+                it->trustNow = false;
+            }
             if (it->wanted) {
                 want(it.key()); // (a reading to be confirmed: the timer brings the window back)
             }
         }
     }
     return true;
+}
+
+// NG Launch marks a window whose look has settled while it held it back (the property ngContentSettled): to be read
+// now, once, whatever its waits say
+bool TitleToneEffect::settled(const EffectWindow *window, const Watched &state) const
+{
+    return !state.trusted && window->property("ngContentSettled").toBool();
 }
 
 namespace
@@ -332,6 +355,18 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
                                                                                 .arg(width)
                                                                                 .arg(QColor(tone.pixel(0, 0)).name(), QColor(tone.pixel(width / 2, 0)).name(), QColor(tone.pixel(width - 1, 0)).name()));
     }
+    // A window that NG Launch has been holding back until its look settled is about to be shown: this reading is
+    // of that settled look, and is taken at once. Waiting for the first moments to pass and for a second reading to
+    // agree, as below, the window came up under a title bar still in the theme's colour, the pre-screen's, and took
+    // its own some hundreds of milliseconds later (Elisa, 2026-12-15).
+    if (state.trustNow) {
+        state.unsure = QImage();
+        state.confirming = false;
+        state.misses = 0;
+        state.calm = 0;
+        tell(window, state, tone);
+        return;
+    }
     // A new reading is taken only when the next one, a moment later, agrees with it: a window is often on its way to
     // something else (the empty sheet before its first picture, a page that is loading, a fade), and a bar that
     // followed each step flashed
@@ -376,7 +411,8 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     state.wanted = true;
     // (one short wait for the reading that confirms; a reading that failed to confirm waits the usual pause, or a
     // window that changes at every frame would be read at the short pace for as long as it does)
-    state.notBefore = m_clock.elapsed() + (moving || again ? Pause : Confirm);
+    const bool young = m_clock.elapsed() - state.born < Young;
+    state.notBefore = m_clock.elapsed() + (moving ? Pause : again ? (young ? YoungPause : Pause) : young ? YoungConfirm : Confirm);
 }
 
 void TitleToneEffect::tell(EffectWindow *window, Watched &state, const QImage &tone)
