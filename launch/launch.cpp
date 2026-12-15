@@ -1743,14 +1743,16 @@ public:
             if (!shown || shown->isDeleted() || start.kind == Chosen::Discreet) {
                 continue; // (the pill of "discreet" is meant to be above everything)
             }
-            const RectF covered = screen->frameGeometry();
+            const RectF covered = shown->expandedGeometry(); // (with its shadow: that too lies over what is under)
             for (EffectWindow *w : order) {
                 if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()) {
                     continue;
                 }
                 const bool above = w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
                     || w->isComboBox() || w->isNotification() || w->isCriticalNotification() || w->isOnScreenDisplay() || w->keepAbove()
-                    || (w->window() == workspace()->activeWindow() && elsewhere(start, nullptr));
+                    || (w->window() == workspace()->activeWindow() && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, nullptr));
+                // (a window to work in, not the desktop: a click on the desktop made it the active "window", it was
+                // painted over the whole pre-screen, and only the frame of the pre-screen was left to see, 2026-12-15)
                 if (!above) {
                     continue;
                 }
@@ -1759,7 +1761,9 @@ public:
                     continue;
                 }
                 WindowPaintData data;
-                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, qEnvironmentVariableIsSet("NG_LAUNCH_OVER_ALL") ? Region::infinite() : Region(viewport.mapToDeviceCoordinatesAligned(both)), data); if (chatty()) { tell(QStringLiteral("   painted over: %1 %2,%3 %4x%5").arg(w->windowClass()).arg(both.x()).arg(both.y()).arg(both.width()).arg(both.height())); }
+                // (not said to be transformed: the blur leaves out a window painted so, and the panel's menu came up over
+                // the pre-screen as clear glass, with nothing behind it blurred, 2026-12-15)
+                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSLUCENT, qEnvironmentVariableIsSet("NG_LAUNCH_OVER_ALL") ? Region::infinite() : Region(viewport.mapToDeviceCoordinatesAligned(both)), data); if (chatty()) { tell(QStringLiteral("   painted over: %1 %2,%3 %4x%5").arg(w->windowClass()).arg(both.x()).arg(both.y()).arg(both.width()).arg(both.height())); }
             }
         }
     }
