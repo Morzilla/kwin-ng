@@ -299,6 +299,16 @@ protected:
             top = titleHeight;
         }
 
+        if (m_kind == Chosen::Splash || m_kind == Chosen::Grow) {
+            // (no shapes: who is coming, in the middle of what the title leaves. Of the styles the line runs here as
+            // on the skeleton, and the lights of the glass drift, above; the others move shapes, and there are none)
+            if (s_chosen.style == Chosen::Line) {
+                runLine(painter, QRectF(10, top - 1, width() - 20, 3));
+            }
+            paintWho(painter, QRectF(0, top, width(), height() - top), 96, true);
+            return;
+        }
+
         // the shapes of the window's content
         QList<QPair<QRectF, qreal>> blocks; // rectangle, radius
         const QRectF body(10, top, width() - 20, height() - top - 10);
@@ -422,6 +432,43 @@ private:
         QColor c = m_dark ? QColor(255, 255, 255) : QColor(30, 42, 66);
         c.setAlphaF(alpha);
         return c;
+    }
+
+    // Who is coming: the program's icon, its name under it, in the middle of a rectangle. With dots: three of them
+    // under the name that light up in turn, every 1.2 s (not with the style "still": nothing moves then).
+    // (the icon as large as said where there is room: on a small sheet a third of its shorter side)
+    void paintWho(QPainter &painter, const QRectF &where, int iconSize, bool dots)
+    {
+        const int icon = qBound(16, int(qMin(where.width(), where.height()) / 3), iconSize);
+        QFont font = painter.font();
+        font.setWeight(QFont::DemiBold);
+        if (icon >= 64) {
+            font.setPointSizeF(font.pointSizeF() * 1.35);
+        }
+        painter.setFont(font);
+        const QFontMetricsF metrics(font);
+        const qreal gap = icon >= 64 ? 16 : 8, dotsHeight = dots ? 26 : 0;
+        const qreal nameHeight = m_name.isEmpty() ? 0 : metrics.height();
+        qreal y = where.center().y() - (icon + gap + nameHeight + dotsHeight) / 2;
+        m_icon.paint(&painter, QRect(qRound(where.center().x() - icon / 2.0), qRound(y), icon, icon));
+        y += icon + gap;
+        if (!m_name.isEmpty()) {
+            painter.setPen(m_text);
+            const QRectF line(where.left() + 12, y, where.width() - 24, nameHeight);
+            painter.drawText(line, Qt::AlignHCenter | Qt::AlignVCenter, metrics.elidedText(m_name, Qt::ElideRight, line.width()));
+            y += nameHeight;
+        }
+        if (!dots) {
+            return;
+        }
+        painter.setPen(Qt::NoPen);
+        const qreal turn = (m_clock.elapsed() % 1200) / 1200.0 * 3.0; // (each dot has a third of the turn)
+        for (int i = 0; i < 3; ++i) {
+            const qreal mine = std::fmod(turn - i + 3.0, 3.0);
+            const qreal lit = (s_chosen.style == Chosen::Still || mine >= 1.0) ? 0.0 : std::sin(mine * M_PI);
+            painter.setBrush(inked(0.16 + 0.40 * lit));
+            painter.drawEllipse(QPointF(where.center().x() + (i - 1) * 18.0, y + 18), 4.0, 4.0);
+        }
     }
 
     // a track, and on it a stretch of the accent that crosses it, growing and shrinking as it goes, every 1.4 s (the
