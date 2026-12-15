@@ -47,14 +47,18 @@ private:
         bool trusted = false; // NG Launch said the window's look has settled, and the reading made on that was taken
         bool trustNow = false; // the reading being made is that one
         qint64 born = 0; // when the window came (ms of m_clock)
+        bool fromKept = false; // its tone is the one kept from the program's last start, not yet seen again in a reading
     };
     void watch(EffectWindow *window);
     void want(EffectWindow *window);
     void read(EffectWindow *window, Watched &state);
     void tell(EffectWindow *window, Watched &state, const QImage &tone);
     bool settled(const EffectWindow *window, const Watched &state) const;
+    void keep(EffectWindow *window, const QImage &tone);
+    QImage kept(EffectWindow *window);
 
     QHash<EffectWindow *, Watched> m_windows;
+    QHash<QString, QImage> m_kept; // by program: what was last written, not to write it again
     QElapsedTimer m_clock;
     QTimer m_later; // a change that came too soon after a reading is read when the pause is over
 };

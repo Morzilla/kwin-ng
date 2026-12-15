@@ -9,8 +9,15 @@
 #include <opengl/gltexture.h>
 
 #include <KDecoration3/Decoration>
+#include <KService>
+#include <KShell>
 
+#include <window.h>
+
+#include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
+#include <QSettings>
 #include <QImage>
 #include <QStandardPaths>
 #include <QVariant>
@@ -136,6 +143,17 @@ void TitleToneEffect::watch(EffectWindow *window)
             want(changed);
         }
     });
+    // what its program's title bar was the last time, at once (see keep()): the readings correct it if need be
+    auto watched = m_windows.find(window);
+    const QImage before = kept(window);
+    if (!before.isNull() && watched != m_windows.end()) {
+        watched->told = true;
+        watched->tone = before;
+        watched->fromKept = true;
+        if (!window->isDeleted() && window->decoration()) {
+            window->decoration()->setProperty("ngTopTone", before);
+        }
+    }
     want(window);
 }
 
@@ -359,6 +377,23 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     // of that settled look, and is taken at once. Waiting for the first moments to pass and for a second reading to
     // agree, as below, the window came up under a title bar still in the theme's colour, the pre-screen's, and took
     // its own some hundreds of milliseconds later (Elisa, 2026-12-15).
+    // A window that was told the tone kept from its program's last start: in its first seconds a reading that says
+    // otherwise is not believed. It is then that a window shows what it is not yet (Elisa: plain glass before its
+    // header), and each such reading took the title bar back to the theme's colour and up again, 2026-12-15. A reading
+    // that agrees with what was kept settles it; after those seconds the readings decide, as for any window.
+    if (state.fromKept) {
+        if (agree(tone, state.tone)) {
+            state.fromKept = false;
+        } else if (m_clock.elapsed() - state.born < Young) {
+            state.unsure = QImage();
+            state.confirming = false;
+            state.wanted = true;
+            state.notBefore = m_clock.elapsed() + 2 * YoungPause;
+            return;
+        } else {
+            state.fromKept = false;
+        }
+    }
     if (state.trustNow) {
         state.unsure = QImage();
         state.confirming = false;
@@ -423,6 +458,111 @@ void TitleToneEffect::tell(EffectWindow *window, Watched &state, const QImage &t
     state.told = true;
     state.tone = tone;
     window->decoration()->setProperty("ngTopTone", tone);
+    keep(window, tone);
+}
+
+// ---- what each program's title bar was, kept from one start to the next
+//
+// A window's top can only be read once the window has drawn it, and then confirmed: its title bar is the theme's for
+// the first tenths of a second, whatever is done about the pace. So the last tone told for a program is kept (a
+// picture of one row under ~/.cache/ng-titletone/, by the name of the program's desktop file) and told to its next
+// window the moment it comes; the readings then go on as ever and correct it if the program has changed its look.
+// What is kept is thrown away after thirty days, and when the program's own files are newer than it (an update of the
+// program: its executable or its desktop file changed), asked for 2026-12-15.
+
+namespace
+{
+QString toneFolder()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/ng-titletone");
+}
+
+// the program a window belongs to, as a file name: its desktop file's name, with nothing in it that a path could use
+QString programOf(const EffectWindow *window)
+{
+    const Window *of = window ? window->window() : nullptr;
+    QString name = of ? of->desktopFileName() : QString();
+    if (name.isEmpty() || name.contains(QLatin1Char('/')) || name.startsWith(QLatin1Char('.'))) {
+        return QString();
+    }
+    return name;
+}
+
+// when the program's own files last changed: its executable, or its desktop file (seconds; 0 when neither is found)
+qint64 programChanged(const QString &program)
+{
+    KService::Ptr service = KService::serviceByDesktopName(program);
+    if (!service) {
+        service = KService::serviceByDesktopName(program.toLower());
+    }
+    if (!service) {
+        return 0;
+    }
+    qint64 latest = QFileInfo(service->entryPath()).lastModified().toSecsSinceEpoch();
+    const QStringList words = KShell::splitArgs(service->exec());
+    if (!words.isEmpty()) {
+        const QString binary = words.constFirst().startsWith(QLatin1Char('/')) ? words.constFirst() : QStandardPaths::findExecutable(words.constFirst());
+        if (!binary.isEmpty()) {
+            latest = qMax(latest, QFileInfo(binary).lastModified().toSecsSinceEpoch());
+        }
+    }
+    return qMax<qint64>(0, latest);
+}
+}
+
+void TitleToneEffect::keep(EffectWindow *window, const QImage &tone)
+{
+    // (not the plain dark bar of a window that is showing a film: that is a state of the moment, not the program's look)
+    if (!tone.isNull() && tone.width() < 8) {
+        return;
+    }
+    const QString program = programOf(window);
+    if (program.isEmpty() || m_kept.value(program) == tone) {
+        return;
+    }
+    m_kept.insert(program, tone);
+    const QString folder = toneFolder();
+    if (!QDir().mkpath(folder)) {
+        return;
+    }
+    QSettings index(folder + QStringLiteral("/index.conf"), QSettings::IniFormat);
+    const QString file = folder + QLatin1Char('/') + program + QStringLiteral(".png");
+    if (tone.isNull()) {
+        QFile::remove(file); // (a see-through window: the theme's own bar, which is what "nothing kept" gives too)
+        index.setValue(program + QStringLiteral("/none"), true);
+    } else if (tone.save(file, "PNG")) {
+        index.setValue(program + QStringLiteral("/none"), false);
+    } else {
+        return;
+    }
+    index.setValue(program + QStringLiteral("/kept"), QDateTime::currentSecsSinceEpoch());
+}
+
+// the tone kept for the window's program, as wide as the window is now; null when there is none to use
+QImage TitleToneEffect::kept(EffectWindow *window)
+{
+    const QString program = programOf(window);
+    if (program.isEmpty()) {
+        return QImage();
+    }
+    const QString folder = toneFolder();
+    QSettings index(folder + QStringLiteral("/index.conf"), QSettings::IniFormat);
+    const qint64 when = index.value(program + QStringLiteral("/kept"), 0).toLongLong();
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (when <= 0 || now - when > 30 * 24 * 3600 || programChanged(program) > when || index.value(program + QStringLiteral("/none")).toBool()) {
+        return QImage();
+    }
+    QImage tone(folder + QLatin1Char('/') + program + QStringLiteral(".png"));
+    const int width = qRound(window->clientGeometry().width());
+    if (tone.isNull() || tone.height() < 1 || width < 8) {
+        return QImage();
+    }
+    tone = tone.convertToFormat(QImage::Format_RGB32);
+    if (tone.width() != width) {
+        tone = tone.scaled(width, tone.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    m_kept.insert(program, tone);
+    return tone;
 }
 
 KWIN_EFFECT_FACTORY_SUPPORTED(TitleToneEffect, "metadata.json", return TitleToneEffect::supported();)

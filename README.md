@@ -77,7 +77,10 @@ apply to the other kinds too.
 What it learns about each program (place, size, whether its window is opaque, how long it takes) is kept in
 `~/.config/ng-launch/places.conf`.
 
-NG Title Tone has one switch, `TitleTone` in group `Common` of the same file.
+NG Title Tone has one switch, `TitleTone` in group `Common` of the same file. So that a program's window has the
+right title bar from its first frame, the last tone of each program is kept in `~/.cache/ng-titletone/` and used
+again at its next start; it is thrown away after thirty days or when the program is updated, and the folder can be
+deleted at any time.
 
 ## When something is wrong
 
