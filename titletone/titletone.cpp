@@ -251,6 +251,22 @@ bool agree(const QImage &a, const QImage &b)
     }
     return count > 0 && apart <= qint64(count) * 9;
 }
+
+// the same to the eye, column by column: two levels, the grain of a dither
+bool same(const QImage &a, const QImage &b)
+{
+    if (a.isNull() || b.isNull() || a.width() != b.width()) {
+        return a.isNull() && b.isNull();
+    }
+    const QRgb *one = reinterpret_cast<const QRgb *>(a.constScanLine(0));
+    const QRgb *other = reinterpret_cast<const QRgb *>(b.constScanLine(0));
+    for (int x = 0; x < a.width(); x += 3) {
+        if (qAbs(qRed(one[x]) - qRed(other[x])) > 2 || qAbs(qGreen(one[x]) - qGreen(other[x])) > 2 || qAbs(qBlue(one[x]) - qBlue(other[x])) > 2) {
+            return false;
+        }
+    }
+    return true;
+}
 }
 
 void TitleToneEffect::read(EffectWindow *window, Watched &state)
@@ -423,9 +439,25 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     // something else (the empty sheet before its first picture, a page that is loading, a fade), and a bar that
     // followed each step flashed
     if (state.told && agree(tone, state.tone)) {
-        state.unsure = QImage();
-        state.confirming = false;
+        // Nearly what the bar has. The little that is left is taken too, once it stays: a header that fades in was
+        // read a moment before its end, the last steps were "the same", and the bar stopped six levels short of the
+        // window under it, a line to the eye in the dark part of Elisa's header (2026-12-16)
         state.misses = 0;
+        if (same(tone, state.tone)) {
+            state.unsure = QImage();
+            state.confirming = false;
+            return;
+        }
+        if (state.confirming && same(tone, state.unsure)) {
+            state.unsure = QImage();
+            state.confirming = false;
+            tell(window, state, tone);
+            return;
+        }
+        state.notBefore = m_clock.elapsed() + (state.confirming ? Pause : Confirm);
+        state.confirming = true;
+        state.unsure = tone;
+        state.wanted = true;
         return;
     }
     if (state.confirming && agree(tone, state.unsure)) {

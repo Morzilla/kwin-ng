@@ -40,6 +40,8 @@
 
 #include "auroralights.h" // (ng/auroralights.h: the lights of a window computed and dithered)
 
+#include "iconink.h" // (ng/iconink.h: an icon of one fixed colour in another)
+
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -246,6 +248,13 @@ public:
         m_text = colours->group(QStringLiteral("Colors:Window")).readEntry("ForegroundNormal", QColor(252, 252, 252));
         m_highlight = colours->group(QStringLiteral("Colors:Selection")).readEntry("BackgroundNormal", QColor(61, 174, 233));
         m_dark = m_window.lightnessF() < 0.5;
+        const QString theme = KConfig(QStringLiteral("kdeglobals"), KConfig::CascadeConfig).group(QStringLiteral("Icons")).readEntry("Theme", QString());
+        if (theme.startsWith(QLatin1String("NeoLine-Accent"))) {
+            const QString index = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("icons/") + theme + QStringLiteral("/index.theme"));
+            if (!index.isEmpty()) {
+                m_ink = QColor(KConfig(index, KConfig::SimpleConfig).group(QStringLiteral("Icon Theme")).readEntry("X-NG-Accent", QString()));
+            }
+        }
 
         m_clock.start();
         m_sweep.setInterval(33);
@@ -255,6 +264,19 @@ public:
         if (s_chosen.style != Chosen::Still) { // (a still picture needs no clock)
             m_sweep.start();
         }
+    }
+
+    // The program's icon. The NeoLine Accent icons have their colour in their files, and KWin goes on drawing the
+    // pictures of the theme it read first: after a change of look a light icon lay on the light glass, hardly seen. An
+    // icon of one colour takes the colour of the theme in use, or white on the outline, which has the desktop behind it.
+    void paintIcon(QPainter *painter, const QRect &where) const
+    {
+        if (!m_ink.isValid()) {
+            m_icon.paint(painter, where);
+            return;
+        }
+        const qreal ratio = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
+        painter->drawPixmap(where, BreezeNg::inkedIcon(m_icon.pixmap(where.size(), ratio), m_kind == Chosen::Outline ? QColor(255, 255, 255) : m_ink));
     }
 
     // how large the pill of the kind "discreet" is: the icon, what it says, and no wider than 420
@@ -289,7 +311,7 @@ protected:
             painter.setPen(QPen(faded(m_dark ? 0.16 : 0.12), 1));
             painter.setBrush(sheet);
             painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2);
-            m_icon.paint(&painter, QRect(12, (height() - 16) / 2, 16, 16));
+            paintIcon(&painter, QRect(12, (height() - 16) / 2, 16, 16));
             const QRectF words(36, 0, width() - 36 - 16, height() - 4);
             painter.setPen(m_text);
             painter.drawText(words, Qt::AlignLeft | Qt::AlignVCenter, QFontMetricsF(painter.font()).elidedText(m_label, Qt::ElideRight, words.width() + 1));
@@ -355,7 +377,7 @@ protected:
         qreal top = 10;
         if (m_bare) {
             const int titleHeight = 38;
-            m_icon.paint(&painter, QRect(12, (titleHeight - 20) / 2, 20, 20));
+            paintIcon(&painter, QRect(12, (titleHeight - 20) / 2, 20, 20));
             QFont bold = painter.font();
             bold.setWeight(QFont::DemiBold);
             painter.setFont(bold);
@@ -520,11 +542,15 @@ private:
         const qreal gap = icon >= 64 ? 16 : 8, dotsHeight = dots ? 26 : 0;
         const qreal nameHeight = m_name.isEmpty() ? 0 : metrics.height();
         qreal y = where.center().y() - (icon + gap + nameHeight + dotsHeight) / 2;
-        m_icon.paint(&painter, QRect(qRound(where.center().x() - icon / 2.0), qRound(y), icon, icon));
+        paintIcon(&painter, QRect(qRound(where.center().x() - icon / 2.0), qRound(y), icon, icon));
         y += icon + gap;
         if (!m_name.isEmpty()) {
-            painter.setPen(m_text);
             const QRectF line(where.left() + 12, y, where.width() - 24, nameHeight);
+            if (m_kind == Chosen::Outline) { // (on the desktop itself, whatever it is: white with a shadow, as on the desktop)
+                painter.setPen(QColor(0, 0, 0, 130));
+                painter.drawText(line.translated(0, 1), Qt::AlignHCenter | Qt::AlignVCenter, metrics.elidedText(m_name, Qt::ElideRight, line.width()));
+            }
+            painter.setPen(m_kind == Chosen::Outline ? QColor(255, 255, 255) : m_text);
             painter.drawText(line, Qt::AlignHCenter | Qt::AlignVCenter, metrics.elidedText(m_name, Qt::ElideRight, line.width()));
             y += nameHeight;
         }
@@ -619,6 +645,7 @@ private:
     QString m_name;
     QString m_label; // the kind "discreet": what the pill says
     QIcon m_icon;
+    QColor m_ink; // (see paintIcon)
     Shape m_shape;
     bool m_bare;
     Chosen::Kind m_kind;
