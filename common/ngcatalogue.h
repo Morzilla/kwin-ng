@@ -27,6 +27,7 @@
 #include <QStringList>
 #include <QtEndian>
 
+#include <algorithm>
 #include <cstring>
 
 class NgCatalogue
@@ -43,7 +44,12 @@ public:
             if (language.startsWith(QLatin1String("en")) || language == QLatin1String("C")) {
                 return; // (the texts of the code)
             }
-            if (language == QLatin1String("it") || language.startsWith(QLatin1String("it_"))) {
+            // (the language alone: "it" of "it_IT", "it-IT", "it@euro")
+            qsizetype tag = 0;
+            while (tag < language.size() && language.at(tag).isLetter()) {
+                ++tag;
+            }
+            if (language.left(tag).compare(QLatin1String("it"), Qt::CaseInsensitive) == 0) {
                 m_italian = true;
                 return;
             }
@@ -53,8 +59,8 @@ public:
                                                            : QStringLiteral("%1/%2/LC_MESSAGES/%3.mo").arg(base, tried, QString::fromUtf8(name)))) {
                     return;
                 }
-                const int cut = qMax(tried.lastIndexOf(QLatin1Char('_')), tried.lastIndexOf(QLatin1Char('@')));
-                tried.truncate(qMax(0, cut));
+                const qsizetype cut = qMax(qMax(tried.lastIndexOf(QLatin1Char('_')), tried.lastIndexOf(QLatin1Char('-'))), tried.lastIndexOf(QLatin1Char('@')));
+                tried.truncate(qMax<qsizetype>(0, cut));
             }
         }
     }
@@ -177,6 +183,21 @@ private:
         return !m_texts.isEmpty();
     }
 
+    static QList<QByteArray> tags(const QByteArray &text)
+    {
+        QList<QByteArray> found;
+        for (qsizetype from = text.indexOf('<'); from >= 0; from = text.indexOf('<', from + 1)) {
+            const qsizetype to = text.indexOf('>', from);
+            if (to < 0) {
+                break;
+            }
+            found << text.mid(from, to - from + 1);
+            from = to;
+        }
+        std::sort(found.begin(), found.end());
+        return found;
+    }
+
     void keep(const QByteArray &original, const QByteArray &translation)
     {
         if (original.isEmpty()) { // the header
@@ -189,6 +210,10 @@ private:
                     m_rule.clear();
                 }
             }
+            return;
+        }
+        // (the tags of a formatted text, its links among them, are the program's: a translation that has others is not used)
+        if (tags(original) != tags(translation)) {
             return;
         }
         // (a text with a plural is kept under its singular)
