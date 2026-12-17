@@ -21,6 +21,11 @@ find_package(epoxy REQUIRED)
 kcoreaddons_add_plugin(ng_launch INSTALL_NAMESPACE "kwin/effects/plugins")
 target_sources(ng_launch PRIVATE launch/launch.cpp)
 target_include_directories(ng_launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
+# (the languages of its texts, in the plugin)
+file(GLOB NG_LANGUAGE_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/po/*.po)
+if(NG_LANGUAGE_FILES)
+    qt_add_resources(ng_launch "ng_launch_po" PREFIX "/kwin-ng-po" BASE ${CMAKE_CURRENT_SOURCE_DIR}/po FILES ${NG_LANGUAGE_FILES})
+endif()
 target_link_libraries(ng_launch PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KF6::Service KWin::kwin KDecoration3::KDecoration epoxy::epoxy)
 
 # NG Title Tone: the title bar continues the top of the window
