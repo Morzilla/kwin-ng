@@ -113,8 +113,9 @@ private:
                 break;
             }
         }
-        auto plain = [](const QString &one) {
-            return one.section(QLatin1Char('.'), 0, 0);
+        auto plain = [](const QString &one) { // (without the codeset: "sr_RS.UTF-8@latin" is "sr_RS@latin")
+            const qsizetype dot = one.indexOf(QLatin1Char('.')), at = one.indexOf(QLatin1Char('@'), dot);
+            return dot < 0 ? one : one.left(dot) + (at < 0 ? QString() : one.mid(at));
         };
         if (locale.isEmpty() || plain(locale) == QLatin1String("C") || plain(locale) == QLatin1String("POSIX")) {
             return {};
@@ -228,7 +229,8 @@ private:
         QByteArray *field = nullptr;
         bool hasContext = false, fuzzy = false, any = false;
         auto finish = [&] {
-            if (any && !fuzzy && !translation.isEmpty() && !translation.startsWith('\0')) {
+            // (the header counts also when marked: msgfmt takes it all the same)
+            if (any && (!fuzzy || (original.isEmpty() && !hasContext)) && !translation.isEmpty() && !translation.startsWith('\0')) {
                 keep(hasContext ? context + '\004' + original : original, translation);
             }
             context.clear();
@@ -244,6 +246,10 @@ private:
             if (line.isEmpty()) {
                 finish();
                 continue;
+            }
+            // (a new text also without an empty line before it: its comments, its context or its English come after a translation)
+            if (field == &translation && (line.startsWith('#') || line.startsWith("msgctxt") || line.startsWith("msgid"))) {
+                finish();
             }
             if (line.startsWith('#')) {
                 fuzzy = fuzzy || (line.startsWith("#,") && line.contains("fuzzy"));
@@ -273,7 +279,7 @@ private:
                     char c = line.at(i);
                     if (c == '\\' && i + 1 < close) {
                         c = line.at(++i);
-                        c = c == 'n' ? '\n' : c == 't' ? '\t' : c;
+                        c = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
                     }
                     *field += c;
                 }
