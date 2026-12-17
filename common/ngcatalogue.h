@@ -1,7 +1,7 @@
 /*
  * SPDX-FileCopyrightText: 2026 Morzilla
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 // The catalogues of the NG texts. English and Italian are written in the code; this finds the other languages: gettext's
