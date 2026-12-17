@@ -103,3 +103,8 @@ you attach any. The runtime folder is yours alone and is emptied when you log ou
 ## Licence
 
 GPL-2.0-or-later; `common/auroralights.h` is LGPL-2.0-or-later.
+
+## Translations
+
+The only words are those of the *Discreet* pill, "Opening …". English and Italian are in the code; another language is a copy of
+`po/ru.po` with its own name (`po/de.po`), which is put in the plugin when it is built.

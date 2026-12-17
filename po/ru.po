@@ -1,0 +1,16 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: kwin-ng\n"
+"Report-Msgid-Bugs-To: https://github.com/Morzilla/kwin-ng/issues\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: launch/launch.cpp: the pill "Discreet", while a program starts; its name is not known
+msgid "Opening…"
+msgstr "Запуск…"
+
+#: launch/launch.cpp: the same; %1 is the name of the program
+msgid "Opening %1…"
+msgstr "Запуск %1…"

@@ -40,6 +40,8 @@
 
 #include "auroralights.h" // (ng/auroralights.h: the lights of a window computed and dithered)
 
+#define NG_CATALOGUE_NO_KI18N
+#include "ngcatalogue.h" // (ng/ngcatalogue.h: the languages of the texts)
 #include "iconink.h" // (ng/iconink.h: an icon of one fixed colour in another)
 
 #include <QElapsedTimer>
@@ -49,7 +51,6 @@
 #include <QIcon>
 #include <QImage>
 #include <QLinearGradient>
-#include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -229,9 +230,9 @@ public:
             // KWin's own tool tips say; what the task bar and the stacking make of one is asked for by name as
             // well, in LaunchEffect::showPill()).
             setFlags(Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput);
-            const bool italian = QLocale().language() == QLocale::Italian;
-            m_label = name.isEmpty() ? (italian ? QStringLiteral("Apro…") : QStringLiteral("Opening…"))
-                                     : (italian ? QStringLiteral("Apro %1…") : QStringLiteral("Opening %1…")).arg(name);
+            // (English and Italian here, the other languages in po/<language>.po, which are put in the plugin)
+            static const NgCatalogue texts("kwin-ng", ":/kwin-ng-po");
+            m_label = name.isEmpty() ? texts.text("Opening…", "Apro…") : texts.text("Opening %1…", "Apro %1…").arg(name);
         }
         QSurfaceFormat format = requestedFormat();
         format.setAlphaBufferSize(8);
