@@ -328,45 +328,54 @@ private:
         }
         QImage picture(device.width(), device.height(), QImage::Format_ARGB32_Premultiplied);
         picture.fill(Qt::transparent);
-        {
+        const auto across = [&](const QPointF &p) {
+            return std::clamp((p.x() - outline.left()) / std::max(1.0, outline.width()), 0.0, 1.0);
+        };
+        // Each layer of the light (the wide soft glow, the narrower one, the line) is drawn on its own, as short pieces
+        // that keep the light's colour and strength at each point: with flat ends, added up, so that where two pieces
+        // meet their edges' part-covered pixels make one whole pixel. With round ends laid one over the other they
+        // doubled the light where they met: a line of beads, "seghettato", not a gradient (2026-12-18); with "lighten"
+        // the beads were still there. Then the layers over each other.
+        struct Layer {
+            qreal width;
+            qreal white; // (towards white; at the head of the first lap more)
+            qreal alpha;
+        };
+        const QList<Layer> layers = glow ? QList<Layer>{{12.0, 0.15, 0.10}, {5.0, 0.15, 0.20}, {1.3, 0.45, 0.75}}
+                                         : QList<Layer>{{6.0, 0.20, 0.22}, {1.5, 0.25, 0.95}};
+        for (const Layer &layer : layers) {
+            QImage sheet(picture.size(), QImage::Format_ARGB32_Premultiplied);
+            sheet.fill(Qt::transparent);
+            {
+                QPainter painter(&sheet);
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.setCompositionMode(QPainter::CompositionMode_Plus);
+                painter.scale(device.width() / box.width(), device.height() / box.height());
+                painter.translate(-box.topLeft());
+                for (int i = 1; i < points.size(); ++i) {
+                    const qreal f = i / qreal(count); // (0 at the tail's end, 1 at the head)
+                    // the glow swells to its middle and dies away at both ends; the first lap grows to its head
+                    const qreal a = glow ? strength * std::sin(f * M_PI) : strength * f * f;
+                    const qreal white = glow || layer.width > 2.0 ? layer.white : layer.white + 0.6 * f * f;
+                    painter.setPen(QPen(tone(across(points[i]), white, layer.alpha * a), layer.width, Qt::SolidLine, Qt::FlatCap));
+                    painter.drawLine(points[i - 1], points[i]);
+                }
+            }
+            QPainter over(&picture);
+            over.drawImage(0, 0, sheet);
+        }
+        if (!glow) {
+            // the head: a small bloom
             QPainter painter(&picture);
             painter.setRenderHint(QPainter::Antialiasing, true);
             painter.scale(device.width() / box.width(), device.height() / box.height());
             painter.translate(-box.topLeft());
-            const auto across = [&](const QPointF &p) {
-                return std::clamp((p.x() - outline.left()) / std::max(1.0, outline.width()), 0.0, 1.0);
-            };
-            for (int i = 1; i < points.size(); ++i) {
-                const qreal f = i / qreal(count); // (0 at the tail's end, 1 at the head)
-                const qreal x = across(points[i]);
-                if (glow) {
-                    // the glow: a wide soft light that swells to its middle and dies away at both ends, and a faint
-                    // line in it; no bright head
-                    const qreal a = strength * std::sin(f * M_PI);
-                    painter.setPen(QPen(tone(x, 0.15, 0.10 * a), 12.0, Qt::SolidLine, Qt::RoundCap));
-                    painter.drawLine(points[i - 1], points[i]);
-                    painter.setPen(QPen(tone(x, 0.15, 0.20 * a), 5.0, Qt::SolidLine, Qt::RoundCap));
-                    painter.drawLine(points[i - 1], points[i]);
-                    painter.setPen(QPen(tone(x, 0.45, 0.75 * a), 1.2, Qt::SolidLine, Qt::RoundCap));
-                    painter.drawLine(points[i - 1], points[i]);
-                } else {
-                    const qreal a = strength * f * f;
-                    // a soft glow round it in the outline's colour, and the bright line, whiter towards the head
-                    painter.setPen(QPen(tone(x, 0.2, 0.22 * a), 6.0, Qt::SolidLine, Qt::RoundCap));
-                    painter.drawLine(points[i - 1], points[i]);
-                    painter.setPen(QPen(tone(x, 0.25 + 0.6 * f * f, 0.95 * a), 1.4, Qt::SolidLine, Qt::RoundCap));
-                    painter.drawLine(points[i - 1], points[i]);
-                }
-            }
-            if (!glow) {
-                // the head: a small bloom
-                QRadialGradient bloom(points.last(), 7.0);
-                bloom.setColorAt(0, tone(across(points.last()), 0.6, 0.60 * strength));
-                bloom.setColorAt(1, tone(across(points.last()), 0.6, 0));
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(bloom);
-                painter.drawEllipse(points.last(), 7.0, 7.0);
-            }
+            QRadialGradient bloom(points.last(), 7.0);
+            bloom.setColorAt(0, tone(across(points.last()), 0.6, 0.60 * strength));
+            bloom.setColorAt(1, tone(across(points.last()), 0.6, 0));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(bloom);
+            painter.drawEllipse(points.last(), 7.0, 7.0);
         }
         // (for tests: NG_EDGELIGHT_DUMP=folder keeps a picture of the first lap half-way round, and one of the glow)
         if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
