@@ -510,16 +510,20 @@ private:
                     painter.setPen(QPen(brush, 1.0));
                     painter.drawRoundedRect(outline.adjusted(-i, -i, i, i), 14 + i, 14 + i);
                 }
-                // inside it, a little
-                for (int i = 1; i <= 4; ++i) {
-                    const qreal t = 1.0 - i / 5.0;
-                    painter.setOpacity(std::min(1.0, 0.10 * t * m_gain));
+                // how soft the glow is: 0 sharp, 1 as soft as it goes (AuroraEdgeLightSoftness; m_reach 4 to 24 px)
+                const qreal soft = std::clamp((m_reach - 4.0) / 20.0, 0.0, 1.0);
+                // inside it, a little: 2 px when sharp, 8 when soft
+                const int inside = int(std::lround(2 + 6 * soft));
+                for (int i = 1; i <= inside; ++i) {
+                    const qreal t = 1.0 - i / (inside + 1.0);
+                    painter.setOpacity(std::min(1.0, (0.10 + 0.04 * soft) * t * m_gain));
                     painter.setPen(QPen(brush, 1.0));
                     painter.drawRoundedRect(outline.adjusted(i, i, -i, -i), std::max(0.0, 14.0 - i), std::max(0.0, 14.0 - i));
                 }
-                // the edge itself, soft
-                painter.setOpacity(std::min(1.0, 0.38 * m_gain));
-                painter.setPen(QPen(brush, 1.6));
+                // the edge itself: a crisp line when the glow is sharp, a wider faint band when it is soft ("nonostante la
+                // sfumatura al 100%, la linea del bordo è sempre netta": it was 1.6 px at 38 % whatever the softness)
+                painter.setOpacity(std::min(1.0, (0.40 - 0.30 * soft) * m_gain));
+                painter.setPen(QPen(brush, 1.4 + 3.0 * soft));
                 painter.drawRoundedRect(outline, 14, 14);
                 if (fielded) {
                     // the window's colours laid into the white glow, keeping its strength: the field over the glow's
