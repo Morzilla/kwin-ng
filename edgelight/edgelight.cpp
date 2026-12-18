@@ -121,14 +121,17 @@ public:
         if (m_windowColours) {
             for (auto it = m_runs.begin(); it != m_runs.end(); ++it) {
                 EffectWindow *w = it.key();
-                if (w->isDeleted() || w->isMinimized() || w->isUserMove() || w->isUserResize()) {
+                if (w->isDeleted() || w->isMinimized()) {
                     continue;
                 }
-                if (it->sampledAt >= 0 && m_clock.elapsed() - it->sampledAt < 2500) {
+                // (while the window is moved or resized, again and again: what shows through its glass changes as it
+                // goes, "si può far ricalcolare in tempo reale allo spostamento della finestra?")
+                const bool moving = w->isUserMove() || w->isUserResize();
+                if (it->sampledAt >= 0 && m_clock.elapsed() - it->sampledAt < (moving ? 150 : 2500)) {
                     continue;
                 }
                 it->sampledAt = m_clock.elapsed();
-                sample(renderTarget, viewport, w, *it);
+                sample(renderTarget, viewport, w, *it, !moving);
             }
         }
         return true;
@@ -183,6 +186,7 @@ private:
         QSize haloSize;
         QColor haloLeft;
         qint64 haloField = 0; // (the colour field the glow was made with: see sample())
+        qreal haloReach = 0;
         // the window's own colours, when the glow takes them ("Colours: window"): a small picture of the colours along
         // its edges, spread outwards past them, made livelier; window pixels x sx (and y sy), past a band of pad
         QImage field;
@@ -191,7 +195,7 @@ private:
         qint64 sampledAt = -1;
         qreal haloGain = 1.0;
     };
-    static constexpr qreal HaloReach = 14; // px the still glow reaches out of the window
+    // (how far the still glow reaches out of the window, in px, is a member now: m_reach, from the settings)
 
     void readLook()
     {
@@ -206,6 +210,9 @@ private:
         m_pulse = common.readEntry("AuroraEdgeLightPulse", true); // ("puoi aggiungere anche un leggero effetto pulse?")
         // ("metti una opzione anche per l'intensità del glow": 25 to 200 %)
         m_gain = std::clamp(common.readEntry("AuroraEdgeLightStrength", 100), 25, 200) / 100.0;
+        // ("puoi anche mettere una opzione per il blur/sfumatura del bagliore?": 0 to 100 %, how far the glow spreads and
+        // how slowly it fades, from about 4 px to about 24 px; 50 % is the 14 px it had)
+        m_reach = 4.0 + 20.0 * std::clamp(common.readEntry("AuroraEdgeLightSoftness", 50), 0, 100) / 100.0;
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
         KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
@@ -259,8 +266,9 @@ private:
     // The window's own colours: drawn once more, off screen, a few dozen pixels wide, through the effects before
     // this one, as NG Title Tone reads the top of a window; then smoothed, spread out past its edges and made as
     // lively and as light as Aurora's lights; a grey window gets a silver light, never the accent's. Read after the screen is painted (see paintScreen()), not while the window is moved or
-    // resized: the reading paints it through the blur once more, which had the wrong picture behind it then.
-    void sample(const RenderTarget &screenTarget, const RenderViewport &screenViewport, EffectWindow *w, Run &run)
+    // resized when it has to be drawn on its own: the reading paints it through the blur once more, which had the wrong
+    // picture behind it then. Read from the screen, it is read while it moves too, every 150 ms.
+    void sample(const RenderTarget &screenTarget, const RenderViewport &screenViewport, EffectWindow *w, Run &run, bool mayDraw)
     {
         const RectF frame = w->frameGeometry();
         if (frame.width() < 40 || frame.height() < 40 || !screenViewport.renderRect().contains(frame.center())) {
@@ -284,7 +292,9 @@ private:
         // cannot be copied, the window drawn on its own, as NG Title Tone does.
         bool taken = target.blitFromRenderTarget(screenTarget, screenViewport, frame.toAlignedRect(), Rect(0, 0, size.width(), size.height()));
         const bool fromScreen = taken;
-        if (!taken) {
+        // (never while the window is moved or resized: drawn once more through the blur then, it flickered, as NG
+        // Title Tone found)
+        if (!taken && mayDraw) {
             RenderTarget renderTarget(&target);
             RenderViewport viewport(frame, s, renderTarget, QPoint());
             GLFramebuffer::pushFramebuffer(&target);
@@ -320,7 +330,7 @@ private:
         // smoothed a little: the colours of regions, not of single letters and icons (a third of the reading's size)
         const QImage smooth = shot.scaled(std::max(4, shot.width() / 3), std::max(4, shot.height() / 3), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                                   .scaled(shot.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        const int pad = std::max(1, int(std::ceil(HaloReach * s)));
+        const int pad = std::max(1, int(std::ceil(m_reach * s)));
         QImage field(smooth.width() + 2 * pad, smooth.height() + 2 * pad, QImage::Format_ARGB32);
         for (int y = 0; y < field.height(); ++y) {
             for (int x = 0; x < field.width(); ++x) {
@@ -359,7 +369,7 @@ private:
         run.sx = smooth.width() / frame.width();
         run.sy = smooth.height() / frame.height();
         run.pad = pad;
-        const qreal m = HaloReach + 4;
+        const qreal m = m_reach + 4;
         effects->addRepaint(frame.adjusted(-m, -m, m, m));
     }
 
@@ -383,16 +393,16 @@ private:
             EffectWindow *w = it.key();
             const qint64 now = it->since.elapsed() + it->skip;
             if (now < Lap + Rise + 100 || it->box.isEmpty()) {
-                const qreal m = HaloReach + 24;
+                const qreal m = m_reach + 24;
                 effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
             } else {
                 if (m_animated) {
-                    effects->addRepaint(it->box.adjusted(-32, -32, 32, 32));
+                    effects->addRepaint(it->box.adjusted(-32 - m_reach, -32 - m_reach, 32 + m_reach, 32 + m_reach));
                 }
                 if (m_pulse) {
                     // (the glow breathes: its band round the window, not the window's inside)
                     const RectF f = w->frameGeometry();
-                    const qreal m = HaloReach + 4, in = 8;
+                    const qreal m = m_reach + 4, in = 8;
                     effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + in));
                     effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
                     effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
@@ -432,7 +442,7 @@ private:
             effects->addRepaint(last);
         }
         if (haloed && !w->isDeleted()) {
-            effects->addRepaint(w->frameGeometry().adjusted(-HaloReach - 2, -HaloReach - 2, HaloReach + 2, HaloReach + 2));
+            effects->addRepaint(w->frameGeometry().adjusted(-m_reach - 2, -m_reach - 2, m_reach + 2, m_reach + 2));
         }
     }
 
@@ -469,7 +479,7 @@ private:
         if (strength <= 0.01 || frame.width() < 40 || frame.height() < 40) {
             return;
         }
-        const qreal M = HaloReach;
+        const qreal M = m_reach;
         const RectF place(frame.x() - M, frame.y() - M, frame.width() + 2 * M, frame.height() + 2 * M);
         const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
         const QSize size(device.width(), device.height());
@@ -477,7 +487,7 @@ private:
             return;
         }
         const qint64 fieldKey = m_windowColours ? run.field.cacheKey() : 0;
-        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey) {
+        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey || run.haloReach != m_reach) {
             QImage picture(size, QImage::Format_ARGB32_Premultiplied);
             picture.fill(Qt::transparent);
             {
@@ -528,6 +538,7 @@ private:
             run.haloLeft = m_left;
             run.haloGain = m_gain;
             run.haloField = fieldKey;
+            run.haloReach = m_reach;
         }
         if (!run.halo) {
             return;
@@ -641,7 +652,7 @@ private:
         for (const QPointF &p : std::as_const(points)) {
             box = box.isNull() ? QRectF(p, QSizeF(1, 1)) : box.united(QRectF(p, QSizeF(1, 1)));
         }
-        const qreal margin = glow ? 18 : 12;
+        const qreal margin = glow ? std::max(12.0, 18.0 * m_reach / 14.0) : 12;
         box.adjust(-margin, -margin, margin, margin);
         const RectF place(frame.x() + box.x(), frame.y() + box.y(), box.width(), box.height());
         const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
@@ -666,7 +677,9 @@ private:
         // ("più sfumato, che stacchi meno con la finestra": the glow wider and its line softer and fainter; it was
         // 12 / 5 / 1.3 px at 10 / 20 / 75 %)
         // (then "con il filo di luce più spesso che scorre intorno": its line 2.2 px, its lights wider)
-        const QList<Layer> layers = glow ? QList<Layer>{{22.0, 0.10, 0.10}, {10.0, 0.12, 0.17}, {4.5, 0.25, 0.36}, {2.2, 0.40, 0.55}}
+        // (the soft lights round the line as wide as the glow's softness asks: m_reach / 14, 1 at 50 %)
+        const qreal wide = m_reach / 14.0;
+        const QList<Layer> layers = glow ? QList<Layer>{{22.0 * wide, 0.10, 0.10}, {10.0 * wide, 0.12, 0.17}, {std::max(2.6, 4.5 * wide), 0.25, 0.36}, {2.2, 0.40, 0.55}}
                                          : QList<Layer>{{9.0, 0.20, 0.18}, {3.0, 0.22, 0.40}, {1.4, 0.25, 0.75}};
         for (const Layer &layer : layers) {
             QImage sheet(picture.size(), QImage::Format_ARGB32_Premultiplied);
@@ -728,6 +741,7 @@ private:
     bool m_dark = true;
     QElapsedTimer m_clock;
     qreal m_gain = 1.0;
+    qreal m_reach = 14; // px the still glow reaches out of the window (AuroraEdgeLightSoftness)
     bool m_dumped = false;
     bool m_dumpedGlow = false;
     QColor m_left = QColor(61, 174, 233);
