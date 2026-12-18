@@ -198,14 +198,20 @@ private:
                 stop(w);
             }
         }
-        for (const Run &run : std::as_const(m_runs)) {
-            if (!run.box.isEmpty()) {
-                effects->addRepaint(run.box);
-            }
-        }
+        // What is painted again must hold where the light was and where it will be: the light and the still glow are
+        // drawn only inside the part of the screen KWin paints (see light()), and what is left out keeps, in each of
+        // the buffers KWin goes round, whatever that buffer last held. With only the light's last place asked for,
+        // its new end was cut off and its old one stayed in some buffers and not in others: it flashed on and off
+        // (2026-12-18). So: the whole window with its glow while everything changes (the first lap, the glow coming
+        // up), then the light's place widened by more than it moves between two frames.
         for (auto it = m_runs.constBegin(); it != m_runs.constEnd(); ++it) {
-            if (it->box.isEmpty()) {
-                it.key()->addRepaintFull(); // (not painted yet: where it will be is not known)
+            EffectWindow *w = it.key();
+            const qint64 now = it->since.elapsed() + it->skip;
+            if (now < Lap + Rise + 100 || it->box.isEmpty()) {
+                const qreal m = HaloReach + 24;
+                effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
+            } else {
+                effects->addRepaint(it->box.adjusted(-32, -32, 32, 32));
             }
         }
     }
