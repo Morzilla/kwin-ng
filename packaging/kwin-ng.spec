@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: CC0-1.0
-%global commit      16f9e4193afb7acfb30564e96d77c7facb113a55
+%global commit      5da32bf1181ad5c6e49881fc7352ecf205b8129b
 %global shortcommit %(c=%{commit}; echo ${c:0:7})
-%global snapdate    202612171521
+%global snapdate    202612180958
 # snapdate: date and time of the commit (YYYYMMDDHHMM), so that two snapshots of one day sort in order
 
 # The effects are C++ plugins of KWin's: they use what KWin keeps for itself, and are good for the one version of
@@ -82,6 +82,9 @@ SCRIPT
 %{_sysconfdir}/xdg/plasma-workspace/env/kwin-ng.sh
 
 %changelog
+* Fri Dec 18 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612180958git5da32bf-1
+- Launch: a panel over the pre-screen can be clicked; a hidden panel is no longer drawn over it
+
 * Thu Dec 17 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612171521git16f9e41-1
 - NG Launch: the words of the Discreet pill can be translated; Russian
 
