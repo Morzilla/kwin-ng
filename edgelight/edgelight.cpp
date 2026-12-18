@@ -10,9 +10,9 @@
 // paints its sides and its foot, the decoration only the title bar: one light running round both, in step, can only
 // be drawn by the compositor, over the window.
 //
-// The light has the colours of the outline under it, the accent's gradient (from the accent on the left to the second
-// colour on the right), whiter towards its head. Only with the look Aurora and a glass with thickness (breezengrc
-// [Common] Variant, AuroraThickness), as the outline it runs on; [Common] AuroraEdgeLight=false switches it off,
+// The light has the colours of Aurora's outline, the accent's gradient (from the accent on the left to the second
+// colour on the right), whiter towards its head. Only with the look Aurora (breezengrc [Common] Variant), with or
+// without the glass's thickness and its outline; [Common] AuroraEdgeLight=false switches it off,
 // AuroraEdgeLightLoop=false keeps the first lap and drops the glow that goes on (it keeps the compositor painting a
 // little all the time). Each frame draws only the lit part into a small picture, over the window in its place in the
 // stacking order (windows above it cover it), and asks for that part of the screen alone to be painted again.
@@ -140,8 +140,9 @@ private:
         KSharedConfig::Ptr config = KSharedConfig::openConfig(QStringLiteral("breezengrc"));
         config->reparseConfiguration();
         const KConfigGroup common = config->group(QStringLiteral("Common"));
-        m_on = common.readEntry("Variant", QString()) == QLatin1String("Aurora") && common.readEntry("AuroraThickness", 0) > 0
-            && common.readEntry("AuroraEdgeLight", true);
+        // (2026-12-18: no longer tied to the glass's thickness, which draws the outline it ran on: "provi a mettere il
+        // filo di luce mobile senza quello fisso?")
+        m_on = common.readEntry("Variant", QString()) == QLatin1String("Aurora") && common.readEntry("AuroraEdgeLight", true);
         m_loop = common.readEntry("AuroraEdgeLightLoop", true);
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
