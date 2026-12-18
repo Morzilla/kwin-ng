@@ -39,6 +39,8 @@
 #include <QSet>
 #include <QTimer>
 #include <QTransform>
+#include <QFileInfo>
+#include <QStandardPaths>
 
 #include <epoxy/gl.h>
 
@@ -126,7 +128,7 @@ public:
                     continue;
                 }
                 it->sampledAt = m_clock.elapsed();
-                sample(w, *it);
+                sample(renderTarget, viewport, w, *it);
             }
         }
         return true;
@@ -259,10 +261,10 @@ private:
     // lively and as light as Aurora's lights. Where the window has no colour of its own (grey, see-through), the
     // accent's gradient. Read after the screen is painted (see paintScreen()), not while the window is moved or
     // resized: the reading paints it through the blur once more, which had the wrong picture behind it then.
-    void sample(EffectWindow *w, Run &run)
+    void sample(const RenderTarget &screenTarget, const RenderViewport &screenViewport, EffectWindow *w, Run &run)
     {
         const RectF frame = w->frameGeometry();
-        if (frame.width() < 40 || frame.height() < 40) {
+        if (frame.width() < 40 || frame.height() < 40 || !screenViewport.renderRect().contains(frame.center())) {
             return;
         }
         const qreal s = 48.0 / std::max(frame.width(), frame.height());
@@ -275,24 +277,44 @@ private:
         if (!target.valid()) {
             return;
         }
-        RenderTarget renderTarget(&target);
-        RenderViewport viewport(frame, s, renderTarget, QPoint());
-        GLFramebuffer::pushFramebuffer(&target);
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        WindowPaintData data;
-        const bool drawn = effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
-        GLFramebuffer::popFramebuffer();
-        if (!drawn) {
+        // As the window is seen: what was just painted on the screen, scaled down by the graphics card. An Aurora
+        // window is glass, whose colour is mostly what is behind it: drawn on its own, off screen, it was a light grey
+        // sheet, and the glow stayed the accent's (2026-12-18, "mi pare siano sempre i colori accent"). If the screen
+        // cannot be copied, the window drawn on its own, as NG Title Tone does.
+        bool taken = target.blitFromRenderTarget(screenTarget, screenViewport, frame.toAlignedRect(), Rect(0, 0, size.width(), size.height()));
+        const bool fromScreen = taken;
+        if (!taken) {
+            RenderTarget renderTarget(&target);
+            RenderViewport viewport(frame, s, renderTarget, QPoint());
+            GLFramebuffer::pushFramebuffer(&target);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            WindowPaintData data;
+            taken = effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
+            GLFramebuffer::popFramebuffer();
+        }
+        if (!taken) {
             return;
         }
-        // (a texture's rows run from the bottom up: the picture comes upside down)
-        const QImage shot = texture->toImage().convertToFormat(QImage::Format_ARGB32).flipped(Qt::Vertical);
+        // (a texture's rows run from the bottom up: the picture comes upside down. What is copied from the screen has no
+        // alpha of its own, a screen being opaque: taken as opaque, or every colour counted as see-through)
+        QImage shot = texture->toImage().convertToFormat(QImage::Format_ARGB32).flipped(Qt::Vertical);
+        if (fromScreen) {
+            shot = shot.convertToFormat(QImage::Format_RGB32).convertToFormat(QImage::Format_ARGB32);
+        }
         if (shot.isNull()) {
             return;
         }
         if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
             shot.save(dump + QStringLiteral("/edgelight-window.png"));
+        }
+        // (to see what was read in a running session: with the folder $XDG_RUNTIME_DIR/ng-edgelight there, each reading
+        // is kept in it, by the window's class, with the colours made of it)
+        const QString debug = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + QStringLiteral("/ng-edgelight");
+        const bool keep = QFileInfo(debug).isDir();
+        const QString name = QString(w->windowClass()).replace(QLatin1Char(' '), QLatin1Char('_')).replace(QLatin1Char('/'), QLatin1Char('_'));
+        if (keep) {
+            shot.save(debug + QStringLiteral("/") + name + QStringLiteral("-window.png"));
         }
         // smoothed: the colours of regions, not of letters and icons
         const QImage smooth = shot.scaled(12, 8, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).scaled(shot.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -310,6 +332,9 @@ private:
                 field.setPixelColor(x, y, QColor::fromRgbF(accent.redF() + (lively.redF() - accent.redF()) * weight, accent.greenF() + (lively.greenF() - accent.greenF()) * weight,
                                                            accent.blueF() + (lively.blueF() - accent.blueF()) * weight));
             }
+        }
+        if (keep) {
+            field.save(debug + QStringLiteral("/") + name + QStringLiteral("-colours.png"));
         }
         if (!run.field.isNull() && run.field.size() == field.size()) {
             // (the same to the eye: kept, so that the glow is not made again for nothing)
@@ -458,13 +483,9 @@ private:
                 QLinearGradient colours(QPointF(0, 0), QPointF(frame.width(), 0));
                 colours.setColorAt(0, tone(0.0, 0.15, 1.0));
                 colours.setColorAt(1, tone(1.0, 0.15, 1.0));
-                QBrush brush(colours);
-                if (m_windowColours && !run.field.isNull()) {
-                    // (the window's colours: the field laid over the glow's place, smoothly scaled up)
-                    brush = QBrush(run.field);
-                    brush.setTransform(QTransform::fromTranslate(-run.pad / run.sx, -run.pad / run.sy).scale(1.0 / run.sx, 1.0 / run.sy));
-                    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-                }
+                // (the window's colours: the glow is drawn in white and coloured after, below)
+                const bool fielded = m_windowColours && !run.field.isNull();
+                const QBrush brush = fielded ? QBrush(Qt::white) : QBrush(colours);
                 painter.setBrush(Qt::NoBrush);
                 // out of the window, fading away
                 for (int i = 1; i <= int(M); ++i) {
@@ -484,6 +505,14 @@ private:
                 painter.setOpacity(std::min(1.0, 0.38 * m_gain));
                 painter.setPen(QPen(brush, 1.6));
                 painter.drawRoundedRect(outline, 14, 14);
+                if (fielded) {
+                    // the window's colours laid into the white glow, keeping its strength: the field over the glow's
+                    // place, smoothly scaled up (a texture as the pens' brush left the glow round it nearly empty)
+                    painter.setOpacity(1.0);
+                    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                    painter.drawImage(QRectF(-run.pad / run.sx, -run.pad / run.sy, run.field.width() / run.sx, run.field.height() / run.sy), run.field);
+                }
             }
             if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
                 picture.save(dump + QStringLiteral("/edgelight-halo.png"));
