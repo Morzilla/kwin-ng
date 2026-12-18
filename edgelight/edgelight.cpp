@@ -38,6 +38,8 @@
 #include <QSet>
 #include <QTimer>
 
+#include <memory>
+
 #include <algorithm>
 #include <cmath>
 
@@ -115,7 +117,11 @@ public:
         }
         // (not over a window that another effect is moving or scaling: the light would run where it is not)
         if (!(mask & PAINT_WINDOW_TRANSFORMED)) {
-            found->box = light(viewport, w, now, data.opacity());
+            if (now >= Lap) {
+                const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
+                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * data.opacity());
+            }
+            found->box = light(viewport, deviceRegion, w, now, data.opacity());
         }
         if (!m_tick.isActive()) {
             // (the first lap at every refresh; the slow glow after it a little less often: it hardly moves in between)
@@ -133,7 +139,11 @@ private:
         QElapsedTimer since;
         qint64 skip = 0; // (Lap: no first lap, the glow from the start: a window that was open already)
         RectF box; // where the light was last painted, in the screen's coordinates
+        std::shared_ptr<GLTexture> halo; // the still glow round the window, made once for its size and colours
+        QSize haloSize;
+        QColor haloLeft;
     };
+    static constexpr qreal HaloReach = 14; // px the still glow reaches out of the window
 
     void readLook()
     {
@@ -214,10 +224,90 @@ private:
             return;
         }
         const RectF last = found->box;
+        const bool haloed = found->halo != nullptr;
         m_runs.erase(found);
         if (!last.isEmpty()) {
             effects->addRepaint(last);
         }
+        if (haloed && !w->isDeleted()) {
+            effects->addRepaint(w->frameGeometry().adjusted(-HaloReach - 2, -HaloReach - 2, HaloReach + 2, HaloReach + 2));
+        }
+    }
+
+    // The still glow round the window in front, under the moving light: a soft light just outside its edge and a
+    // little inside, in the outline's colours, coming up with the moving glow. (2026-12-18: "il filo fisso non era
+    // glow ed in effetti era brutto... prova a farlo fisso glow, con il filo di luce più spesso che scorre intorno".
+    // The fixed outline was the widget style's line, Aurora's glass thickness; this one is the compositor's, so it
+    // can reach out of the window.) Drawn once into a picture for the window's size and kept.
+    void halo(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal strength)
+    {
+        const RectF frame = w->frameGeometry();
+        if (strength <= 0.01 || frame.width() < 40 || frame.height() < 40) {
+            return;
+        }
+        const qreal M = HaloReach;
+        const RectF place(frame.x() - M, frame.y() - M, frame.width() + 2 * M, frame.height() + 2 * M);
+        const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
+        const QSize size(device.width(), device.height());
+        if (size.isEmpty()) {
+            return;
+        }
+        if (!run.halo || run.haloSize != size || run.haloLeft != m_left) {
+            QImage picture(size, QImage::Format_ARGB32_Premultiplied);
+            picture.fill(Qt::transparent);
+            {
+                QPainter painter(&picture);
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.scale(size.width() / place.width(), size.height() / place.height());
+                painter.translate(M, M);
+                const QRectF outline(0.5, 0.5, frame.width() - 1.0, frame.height() - 1.0);
+                QLinearGradient colours(QPointF(0, 0), QPointF(frame.width(), 0));
+                colours.setColorAt(0, tone(0.0, 0.15, 1.0));
+                colours.setColorAt(1, tone(1.0, 0.15, 1.0));
+                const QBrush brush(colours);
+                painter.setBrush(Qt::NoBrush);
+                // out of the window, fading away
+                for (int i = 1; i <= int(M); ++i) {
+                    const qreal t = 1.0 - i / M;
+                    painter.setOpacity(0.20 * t * t);
+                    painter.setPen(QPen(brush, 1.0));
+                    painter.drawRoundedRect(outline.adjusted(-i, -i, i, i), 14 + i, 14 + i);
+                }
+                // inside it, a little
+                for (int i = 1; i <= 4; ++i) {
+                    const qreal t = 1.0 - i / 5.0;
+                    painter.setOpacity(0.10 * t);
+                    painter.setPen(QPen(brush, 1.0));
+                    painter.drawRoundedRect(outline.adjusted(i, i, -i, -i), std::max(0.0, 14.0 - i), std::max(0.0, 14.0 - i));
+                }
+                // the edge itself, soft
+                painter.setOpacity(0.38);
+                painter.setPen(QPen(brush, 1.6));
+                painter.drawRoundedRect(outline, 14, 14);
+            }
+            if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
+                picture.save(dump + QStringLiteral("/edgelight-halo.png"));
+            }
+            run.halo = GLTexture::upload(picture);
+            run.haloSize = size;
+            run.haloLeft = m_left;
+        }
+        if (!run.halo) {
+            return;
+        }
+        ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
+        QMatrix4x4 mvp = viewport.projectionMatrix();
+        mvp.translate(device.x(), device.y());
+        binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
+        const float a = float(std::clamp(strength, 0.0, 1.0));
+        binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
+        // (only inside the part of the screen being painted: see light())
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_SCISSOR_TEST);
+        run.halo->render(deviceRegion, QSizeF(size), true);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
     }
 
     void run(EffectWindow *w)
@@ -258,7 +348,7 @@ private:
     }
 
     // the light at `now` ms since the window took the focus, drawn over the window; where it was drawn
-    RectF light(const RenderViewport &viewport, EffectWindow *w, qint64 now, qreal opacity)
+    RectF light(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, qint64 now, qreal opacity)
     {
         const RectF frame = w->frameGeometry();
         if (frame.width() < 40 || frame.height() < 40) {
@@ -320,7 +410,7 @@ private:
         for (const QPointF &p : std::as_const(points)) {
             box = box.isNull() ? QRectF(p, QSizeF(1, 1)) : box.united(QRectF(p, QSizeF(1, 1)));
         }
-        const qreal margin = glow ? 16 : 12;
+        const qreal margin = glow ? 18 : 12;
         box.adjust(-margin, -margin, margin, margin);
         const RectF place(frame.x() + box.x(), frame.y() + box.y(), box.width(), box.height());
         const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
@@ -344,7 +434,8 @@ private:
         };
         // ("più sfumato, che stacchi meno con la finestra": the glow wider and its line softer and fainter; it was
         // 12 / 5 / 1.3 px at 10 / 20 / 75 %)
-        const QList<Layer> layers = glow ? QList<Layer>{{18.0, 0.10, 0.09}, {8.0, 0.12, 0.15}, {3.0, 0.25, 0.30}, {1.2, 0.35, 0.32}}
+        // (then "con il filo di luce più spesso che scorre intorno": its line 2.2 px, its lights wider)
+        const QList<Layer> layers = glow ? QList<Layer>{{22.0, 0.10, 0.10}, {10.0, 0.12, 0.17}, {4.5, 0.25, 0.36}, {2.2, 0.40, 0.55}}
                                          : QList<Layer>{{9.0, 0.20, 0.18}, {3.0, 0.22, 0.40}, {1.4, 0.25, 0.75}};
         for (const Layer &layer : layers) {
             QImage sheet(picture.size(), QImage::Format_ARGB32_Premultiplied);
@@ -398,9 +489,15 @@ private:
         QMatrix4x4 mvp = viewport.projectionMatrix();
         mvp.translate(device.x(), device.y());
         binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
+        // Only inside the part of the screen being painted. KWin paints again only what changed (a title bar button under
+        // the pointer, say), over what the buffer held a few frames before, the light included: laid over the whole of
+        // its place it doubled where the old light was, and the glow flickered while the pointer was on the title
+        // bar's buttons (2026-12-18)
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        texture->render(QSizeF(device.width(), device.height()));
+        glEnable(GL_SCISSOR_TEST);
+        texture->render(deviceRegion, QSizeF(device.width(), device.height()), true);
+        glDisable(GL_SCISSOR_TEST);
         glDisable(GL_BLEND);
         return place;
     }
