@@ -13,8 +13,8 @@
 // The light has the colours of Aurora's outline, the accent's gradient (from the accent on the left to the second
 // colour on the right), whiter towards its head. Only with the look Aurora (breezengrc [Common] Variant), with or
 // without the glass's thickness and its outline; [Common] AuroraEdgeLight=false switches it off,
-// AuroraEdgeLightLoop=false keeps the first lap and drops the glow that goes on (it keeps the compositor painting a
-// little all the time). Each frame draws only the lit part into a small picture, over the window in its place in the
+// AuroraEdgeLightAnimated=false keeps the still glow round the window in front alone, without the lap and the moving
+// light (which keep the compositor painting a little all the time). Both are in Breeze NG's settings, "Windows". Each frame draws only the lit part into a small picture, over the window in its place in the
 // stacking order (windows above it cover it), and asks for that part of the screen alone to be painted again.
 #include <core/rendertarget.h>
 #include <core/renderviewport.h>
@@ -95,6 +95,14 @@ public:
     void reconfigure(ReconfigureFlags) override
     {
         readLook();
+        // (switched off, or the animation off: what was drawn goes; the window in front gets the new kind of light)
+        const QList<EffectWindow *> running = m_runs.keys();
+        for (EffectWindow *w : running) {
+            stop(w);
+        }
+        if (EffectWindow *front = effects->activeWindow()) {
+            run(front);
+        }
     }
 
     bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override
@@ -105,7 +113,7 @@ public:
             return painted;
         }
         const qint64 now = found->since.elapsed() + found->skip;
-        if (w->isDeleted() || w->isMinimized() || w->isFullScreen() || (now >= Lap && (!m_loop || filling(w)))) {
+        if (w->isDeleted() || w->isMinimized() || w->isFullScreen() || (now >= Lap && filling(w))) {
             const RectF last = found->box;
             m_runs.erase(found);
             QTimer::singleShot(0, this, [last] {
@@ -119,13 +127,16 @@ public:
         if (!(mask & PAINT_WINDOW_TRANSFORMED)) {
             if (now >= Lap) {
                 const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
-                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * data.opacity());
+                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * breath(now) * data.opacity());
             }
-            found->box = light(viewport, deviceRegion, w, now, data.opacity());
+            if (m_animated) {
+                found->box = light(viewport, deviceRegion, w, now, data.opacity());
+            }
         }
-        if (!m_tick.isActive()) {
+        // (the glow alone is still once it has come up: nothing to paint again until something else asks)
+        if (!m_tick.isActive() && (m_animated || m_pulse || now < Lap + Rise + 100)) {
             // (the first lap at every refresh; the slow glow after it a little less often: it hardly moves in between)
-            m_tick.start(now < Lap ? 0 : 33);
+            m_tick.start(now < Lap ? 0 : (m_animated ? 33 : 50));
         }
         return painted;
     }
@@ -153,7 +164,9 @@ private:
         // (2026-12-18: no longer tied to the glass's thickness, which draws the outline it ran on: "provi a mettere il
         // filo di luce mobile senza quello fisso?")
         m_on = common.readEntry("Variant", QString()) == QLatin1String("Aurora") && common.readEntry("AuroraEdgeLight", true);
-        m_loop = common.readEntry("AuroraEdgeLightLoop", true);
+        // (the settings of Breeze NG, "Windows" › "Light round the window": the glow alone, or animated too)
+        m_animated = common.readEntry("AuroraEdgeLightAnimated", true);
+        m_pulse = common.readEntry("AuroraEdgeLightPulse", true); // ("puoi aggiungere anche un leggero effetto pulse?")
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
         KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
@@ -211,9 +224,30 @@ private:
                 const qreal m = HaloReach + 24;
                 effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
             } else {
-                effects->addRepaint(it->box.adjusted(-32, -32, 32, 32));
+                if (m_animated) {
+                    effects->addRepaint(it->box.adjusted(-32, -32, 32, 32));
+                }
+                if (m_pulse) {
+                    // (the glow breathes: its band round the window, not the window's inside)
+                    const RectF f = w->frameGeometry();
+                    const qreal m = HaloReach + 4, in = 8;
+                    effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + in));
+                    effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
+                    effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
+                    effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
+                }
             }
         }
+    }
+
+    // the still glow's breath (AuroraEdgeLightPulse): between 80 and 100 % of it, a breath every 4 s, after it has come up
+    qreal breath(qint64 now) const
+    {
+        if (!m_pulse || now < Lap + Rise) {
+            return 1.0;
+        }
+        const qreal t = (now - Lap - Rise) / 4000.0;
+        return 0.80 + 0.20 * (0.5 + 0.5 * std::cos(2.0 * M_PI * t));
     }
 
     // a window that fills the screen, maximised or full screen: no glow round it ("il bagliore ovviamente mettilo solo
@@ -353,8 +387,8 @@ private:
             return;
         }
         const bool opening = m_new.remove(w);
-        if (!opening && (!m_loop || filling(w))) {
-            return; // (the first lap is for a window just opened; the glow only round a window of its own size)
+        if (filling(w) && !(opening && m_animated)) {
+            return; // (the glow only round a window of its own size; the first lap for a window just opened)
         }
         if (m_runs.contains(w) && !opening) {
             return; // (already lit: told twice. A window just opened is told it is in front before it is told it has
@@ -362,7 +396,7 @@ private:
         }
         Run run;
         run.since.start();
-        run.skip = opening ? 0 : Lap;
+        run.skip = opening && m_animated ? 0 : Lap; // (without the animation, the still glow alone, coming up)
         m_runs.insert(w, run);
         w->addRepaintFull();
     }
@@ -511,7 +545,8 @@ private:
     }
 
     bool m_on = false;
-    bool m_loop = true;
+    bool m_animated = true;
+    bool m_pulse = true;
     bool m_dumped = false;
     bool m_dumpedGlow = false;
     QColor m_left = QColor(61, 174, 233);
