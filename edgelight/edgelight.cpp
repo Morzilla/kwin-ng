@@ -240,6 +240,28 @@ private:
         }
     }
 
+    // A picture laid at `device`, only inside the part of the screen being painted. KWin paints again only what changed
+    // (a title bar button under the pointer, say), over what the buffer held a few frames before, the light included:
+    // laid over the whole of its place it doubled where the old light was, and the glow flickered while the pointer was
+    // on the title bar's buttons (2026-12-18). Cut here, piece by piece, from the picture: clipping with the graphics
+    // card's scissor came out right in a nested KWin and wrong on the screen (the light flashed on and off).
+    void clipped(GLTexture *texture, const Rect &device, const Region &deviceRegion, const RenderViewport &viewport, ShaderBinder &binder)
+    {
+        const Region parts = deviceRegion.intersected(device);
+        if (parts.isEmpty()) {
+            return;
+        }
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        for (const Rect &r : parts.rects()) {
+            QMatrix4x4 mvp = viewport.projectionMatrix();
+            mvp.translate(r.x(), r.y());
+            binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
+            texture->render(RectF(r.x() - device.x(), r.y() - device.y(), r.width(), r.height()), Region::infinite(), QSizeF(r.width(), r.height()));
+        }
+        glDisable(GL_BLEND);
+    }
+
     // The still glow round the window in front, under the moving light: a soft light just outside its edge and a
     // little inside, in the outline's colours, coming up with the moving glow. (2026-12-18: "il filo fisso non era
     // glow ed in effetti era brutto... prova a farlo fisso glow, con il filo di luce più spesso che scorre intorno".
@@ -302,18 +324,10 @@ private:
             return;
         }
         ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
-        QMatrix4x4 mvp = viewport.projectionMatrix();
-        mvp.translate(device.x(), device.y());
-        binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
         const float a = float(std::clamp(strength, 0.0, 1.0));
         binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
-        // (only inside the part of the screen being painted: see light())
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glEnable(GL_SCISSOR_TEST);
-        run.halo->render(deviceRegion, QSizeF(size), true);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_BLEND);
+        // (only inside the part of the screen being painted: see clipped())
+        clipped(run.halo.get(), device, deviceRegion, viewport, binder);
     }
 
     void run(EffectWindow *w)
@@ -492,19 +506,7 @@ private:
             return place;
         }
         ShaderBinder binder(ShaderTrait::MapTexture);
-        QMatrix4x4 mvp = viewport.projectionMatrix();
-        mvp.translate(device.x(), device.y());
-        binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
-        // Only inside the part of the screen being painted. KWin paints again only what changed (a title bar button under
-        // the pointer, say), over what the buffer held a few frames before, the light included: laid over the whole of
-        // its place it doubled where the old light was, and the glow flickered while the pointer was on the title
-        // bar's buttons (2026-12-18)
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glEnable(GL_SCISSOR_TEST);
-        texture->render(deviceRegion, QSizeF(device.width(), device.height()), true);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_BLEND);
+        clipped(texture.get(), device, deviceRegion, viewport, binder);
         return place;
     }
 
