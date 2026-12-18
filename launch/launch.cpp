@@ -65,6 +65,9 @@
 
 #include <epoxy/gl.h>
 
+#include <QRegion>
+#include <QResizeEvent>
+#include <QtMath>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -240,6 +243,7 @@ public:
         // (what is behind the glass is blurred, as behind the program's window: the whole of it. Not behind the
         // outline, which is there to let what is behind be seen as it is.)
         // (nor behind the pill: the blur is of the whole rectangle, and would show its corners round the pill)
+        // (the region follows the sheet's round corners: see blurRegion(), made again at every size)
         if (kind != Chosen::Outline && kind != Chosen::Discreet) {
             setProperty("kwin_blur", QVariant::fromValue(QRegion()));
         }
@@ -641,6 +645,42 @@ private:
         BreezeNg::paintAuroraLights(&painter, window, sheet, washes, lights, qBound(0, common.readEntry("AuroraGrain", 30), 100));
         painter.end();
         m_glass = image;
+    }
+
+    // The blur behind the glass, the shape of the sheet: with the whole rectangle (an empty region) the blur showed
+    // round every round corner, a small square of the desktop blurred and brighter (his screenshot, 2026-12-18). A
+    // bare sheet is round at its four corners; under the decoration's title bar, at the two lower ones. (A region has
+    // no half pixels: each row of a corner starts where the curve has covered at least half of the pixel.)
+    QRegion blurRegion() const
+    {
+        const int w = width();
+        const int h = height();
+        const int r = qMin(14, qMin(w, h) / 2);
+        QRegion region(0, 0, w, h);
+        for (int y = 0; y < r; ++y) {
+            const qreal dy = r - y - 0.5;
+            const int cut = qCeil(r - std::sqrt(qMax<qreal>(0.0, qreal(r) * r - dy * dy)) - 0.5);
+            if (cut <= 0) {
+                continue;
+            }
+            const auto corners = [&](int row) {
+                region -= QRegion(0, row, cut, 1);
+                region -= QRegion(w - cut, row, cut, 1);
+            };
+            if (m_bare) {
+                corners(y);
+            }
+            corners(h - 1 - y);
+        }
+        return region;
+    }
+
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QRasterWindow::resizeEvent(event);
+        if (m_kind != Chosen::Outline && m_kind != Chosen::Discreet && width() > 0 && height() > 0) {
+            setProperty("kwin_blur", QVariant::fromValue(blurRegion()));
+        }
     }
 
     QString m_name;
