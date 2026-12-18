@@ -895,6 +895,47 @@ private:
     }
 
     // the programs an icon stands for: the installed programs that name it (which of them is starting: see started())
+    // The program a window is of: its desktop file, as the compositor knows it. An X11 window (through XWayland) that
+    // names none has only its class: GridCraft, an egui program, comes up as an X11 window with the class
+    // "ai.storyteller.gridcraft" and no desktop file; its window was not known for its start's, and the pre-screen
+    // stayed beside it, a second, smaller window (2026-12-18). Such a window is the program whose desktop file has
+    // that name, or that says it with StartupWMClass.
+    static QString programOf(const Window *window)
+    {
+        if (!window) {
+            return QString();
+        }
+        if (const QString named = window->desktopFileName(); !named.isEmpty()) {
+            return named;
+        }
+        const QString windowClass = !window->resourceClass().isEmpty() ? window->resourceClass() : window->resourceName();
+        if (windowClass.isEmpty()) {
+            return QString();
+        }
+        static QHash<QString, QString> found; // (the list of programs is read once for each class)
+        if (const auto known = found.constFind(windowClass.toLower()); known != found.constEnd()) {
+            return known.value();
+        }
+        QString program;
+        if (KService::Ptr service = KService::serviceByDesktopName(windowClass)) {
+            program = service->desktopEntryName();
+        } else {
+            const KService::List all = KService::allServices();
+            for (const KService::Ptr &one : all) {
+                const QString wmClass = one->property<QString>(QStringLiteral("StartupWMClass"));
+                if (!wmClass.isEmpty() && wmClass.compare(windowClass, Qt::CaseInsensitive) == 0) {
+                    program = one->desktopEntryName();
+                    break;
+                }
+            }
+        }
+        if (program.isEmpty()) {
+            program = windowClass.toLower(); // (as KWin does with a Wayland window's app id: a name to remember it by)
+        }
+        found.insert(windowClass.toLower(), program);
+        return program;
+    }
+
     static KService::List programsOf(const QIcon &icon)
     {
         KService::List found;
@@ -981,7 +1022,7 @@ private:
             if (!window || w->isDeleted() || window->isInternal() || !w->isNormalWindow()) {
                 continue;
             }
-            const QString theirs = window->desktopFileName();
+            const QString theirs = programOf(window);
             if (!theirs.isEmpty() && (start->program.compare(theirs, Qt::CaseInsensitive) == 0 || start->alike.contains(theirs, Qt::CaseInsensitive))) {
                 start->before.append(window);
             }
@@ -1390,7 +1431,7 @@ private:
             return;
         }
         auto early = [this, window] {
-            Start *start = find(window->desktopFileName());
+            Start *start = find(programOf(window));
             Window *screen = start ? windowOf(*start) : nullptr;
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
@@ -1432,6 +1473,7 @@ private:
             }
         };
         connect(window, &Window::desktopFileNameChanged, this, early);
+        connect(window, &Window::windowClassChanged, this, early); // (an X11 window without a desktop file: see programOf())
         early();
     }
 
@@ -1450,7 +1492,7 @@ private:
             // (not the program's own window, made the active one as it is mapped, a moment before this effect hears
             // of it: it was taken for another window the user had gone to, and the guard went up and down again
             // at every start; seen in the trace, 2026-12-15)
-            const QString theirs = active ? active->desktopFileName() : QString();
+            const QString theirs = programOf(active);
             const bool own = !theirs.isEmpty() && (start.program.compare(theirs, Qt::CaseInsensitive) == 0 || start.alike.contains(theirs, Qt::CaseInsensitive)) && !start.before.contains(QPointer<Window>(active));
             if (!start.windowCame && !own && elsewhere(start, nullptr)) {
                 wanted = true;
@@ -1478,8 +1520,8 @@ private:
         QTimer::singleShot(0, this, [this] {
             guard();
         });
-        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry())));
-        Start *start = find(window->desktopFileName());
+        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window)));
+        Start *start = find(programOf(window));
         if (!start) {
             return;
         }
@@ -1494,12 +1536,12 @@ private:
         }
         start->window = window;
         start->windowCame = true;
-        if (start->program.compare(window->desktopFileName(), Qt::CaseInsensitive) != 0) {
+        if (start->program.compare(programOf(window), Qt::CaseInsensitive) != 0) {
             // (the start of an icon that several programs name, and it was another of them: from here on the start is
             // that program's, so that what is learnt of this window, how long it took, whether it is opaque, is kept
             // under its own name)
-            tell(QStringLiteral("%1: the start taken for it was of %2, which has the same icon").arg(start->program, window->desktopFileName()));
-            start->program = window->desktopFileName();
+            tell(QStringLiteral("%1: the start taken for it was of %2, which has the same icon").arg(start->program, programOf(window)));
+            start->program = programOf(window);
         }
         start->alike.clear();
         start->sure = true;
@@ -1579,7 +1621,7 @@ private:
         // would take the focus from where the user is; the program's own request, when it comes, is KWin's to judge)
         if (!start->over && (dragged || unseen || !elsewhere(*start, window)) && waylandServer() && waylandServer()->xdgActivationIntegration() && window->surface()) {
             waylandServer()->xdgActivationIntegration()->activateSurface(window->surface(), token);
-            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(find(window->desktopFileName()) && find(window->desktopFileName())->over));
+            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(find(programOf(window)) && find(programOf(window))->over));
         }
         // The window is made the active one here, before the drag is handed to it: a window that is being moved
         // cannot be given the focus (tried four times in a second during a drag, 2026-12-14: none took, the one at
@@ -2479,7 +2521,7 @@ private:
         if (!window || window->isInternal() || !w->isNormalWindow() || window->isFullScreen()) {
             return;
         }
-        const QString program = window->desktopFileName();
+        const QString program = programOf(window);
         const RectF g = window->maximizeMode() == MaximizeRestore ? window->frameGeometry() : window->geometryRestore();
         if (program.isEmpty() || g.width() < 200 || g.height() < 150) {
             return;
