@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "A light runs once round the edge of a window when it takes the focus",
+        "Description[it]": "Una luce fa un giro del bordo della finestra quando prende il focus",
+        "EnabledByDefault": true,
+        "Id": "ng_edgelight",
+        "License": "GPL",
+        "Name": "NG Edge Light",
+        "Name[it]": "NG Edge Light"
+    }
+}
