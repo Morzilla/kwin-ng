@@ -258,8 +258,7 @@ private:
 
     // The window's own colours: drawn once more, off screen, a few dozen pixels wide, through the effects before
     // this one, as NG Title Tone reads the top of a window; then smoothed, spread out past its edges and made as
-    // lively and as light as Aurora's lights. Where the window has no colour of its own (grey, see-through), the
-    // accent's gradient. Read after the screen is painted (see paintScreen()), not while the window is moved or
+    // lively and as light as Aurora's lights; a grey window gets a silver light, never the accent's. Read after the screen is painted (see paintScreen()), not while the window is moved or
     // resized: the reading paints it through the blur once more, which had the wrong picture behind it then.
     void sample(const RenderTarget &screenTarget, const RenderViewport &screenViewport, EffectWindow *w, Run &run)
     {
@@ -324,13 +323,17 @@ private:
             for (int x = 0; x < field.width(); ++x) {
                 // (past the edges, the edge's colour: the glow outside the window takes the colour beside it)
                 const QColor c = smooth.pixelColor(std::clamp(x - pad, 0, smooth.width() - 1), std::clamp(y - pad, 0, smooth.height() - 1));
-                const qreal across = std::clamp((x - pad) / qreal(std::max(1, smooth.width() - 1)), 0.0, 1.0);
-                const QColor accent = tone(across, 0.0, 1.0);
+                // The window's own colour there, as light as Aurora's lights, its saturation raised; a grey window a silver
+                // light, never the accent ("mi sembra sia sempre il colore accent": a window with a faint tint, Dolphin's
+                // slate glass at a saturation of 0.11, was taken for grey and given the accent's gradient, the same as
+                // the choice "Accent")
                 const qreal hue = c.hslHueF();
-                const qreal weight = hue < 0 ? 0.0 : std::clamp((c.hslSaturationF() - 0.10) * 3.0, 0.0, 1.0) * std::clamp(c.alphaF() * 1.5, 0.0, 1.0);
-                const QColor lively = hue < 0 ? accent : QColor::fromHslF(hue, std::clamp(c.hslSaturationF() * 1.3, 0.45, 0.95), m_dark ? 0.66 : 0.52);
-                field.setPixelColor(x, y, QColor::fromRgbF(accent.redF() + (lively.redF() - accent.redF()) * weight, accent.greenF() + (lively.greenF() - accent.greenF()) * weight,
-                                                           accent.blueF() + (lively.blueF() - accent.blueF()) * weight));
+                const qreal saturation = hue < 0 ? 0.0 : c.hslSaturationF();
+                const qreal weight = std::clamp(saturation * 8.0, 0.0, 1.0);
+                const QColor silver = QColor::fromHslF(0.0, 0.0, m_dark ? 0.80 : 0.62);
+                const QColor lively = hue < 0 ? silver : QColor::fromHslF(hue, std::clamp(saturation * 2.2, 0.0, 0.90), m_dark ? 0.66 : 0.52);
+                field.setPixelColor(x, y, QColor::fromRgbF(silver.redF() + (lively.redF() - silver.redF()) * weight, silver.greenF() + (lively.greenF() - silver.greenF()) * weight,
+                                                           silver.blueF() + (lively.blueF() - silver.blueF()) * weight));
             }
         }
         if (keep) {
