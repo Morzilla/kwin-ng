@@ -266,7 +266,9 @@ private:
         if (frame.width() < 40 || frame.height() < 40 || !screenViewport.renderRect().contains(frame.center())) {
             return;
         }
-        const qreal s = 48.0 / std::max(frame.width(), frame.height());
+        // (160 px on its long side: "puoi campionare il bagliore più precisamente?" At 48, smoothed down to 12 by 8,
+        // the colours of a whole stretch of the window ran into each other)
+        const qreal s = 160.0 / std::max(frame.width(), frame.height());
         const QSize size(std::max(4, int(std::ceil(frame.width() * s))), std::max(4, int(std::ceil(frame.height() * s))));
         std::unique_ptr<GLTexture> texture = GLTexture::allocate(GL_RGBA8, size);
         if (!texture) {
@@ -315,8 +317,9 @@ private:
         if (keep) {
             shot.save(debug + QStringLiteral("/") + name + QStringLiteral("-window.png"));
         }
-        // smoothed: the colours of regions, not of letters and icons
-        const QImage smooth = shot.scaled(12, 8, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).scaled(shot.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        // smoothed a little: the colours of regions, not of single letters and icons (a third of the reading's size)
+        const QImage smooth = shot.scaled(std::max(4, shot.width() / 3), std::max(4, shot.height() / 3), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                                  .scaled(shot.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         const int pad = std::max(1, int(std::ceil(HaloReach * s)));
         QImage field(smooth.width() + 2 * pad, smooth.height() + 2 * pad, QImage::Format_ARGB32);
         for (int y = 0; y < field.height(); ++y) {
