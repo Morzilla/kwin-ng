@@ -319,7 +319,7 @@ private:
         for (const QPointF &p : std::as_const(points)) {
             box = box.isNull() ? QRectF(p, QSizeF(1, 1)) : box.united(QRectF(p, QSizeF(1, 1)));
         }
-        const qreal margin = glow ? 14 : 10;
+        const qreal margin = glow ? 16 : 12;
         box.adjust(-margin, -margin, margin, margin);
         const RectF place(frame.x() + box.x(), frame.y() + box.y(), box.width(), box.height());
         const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
@@ -341,8 +341,10 @@ private:
             qreal white; // (towards white; at the head of the first lap more)
             qreal alpha;
         };
-        const QList<Layer> layers = glow ? QList<Layer>{{12.0, 0.15, 0.10}, {5.0, 0.15, 0.20}, {1.3, 0.45, 0.75}}
-                                         : QList<Layer>{{6.0, 0.20, 0.22}, {1.5, 0.25, 0.95}};
+        // ("più sfumato, che stacchi meno con la finestra": the glow wider and its line softer and fainter; it was
+        // 12 / 5 / 1.3 px at 10 / 20 / 75 %)
+        const QList<Layer> layers = glow ? QList<Layer>{{18.0, 0.10, 0.09}, {8.0, 0.12, 0.15}, {3.0, 0.25, 0.30}, {1.2, 0.35, 0.32}}
+                                         : QList<Layer>{{9.0, 0.20, 0.18}, {3.0, 0.22, 0.40}, {1.4, 0.25, 0.75}};
         for (const Layer &layer : layers) {
             QImage sheet(picture.size(), QImage::Format_ARGB32_Premultiplied);
             sheet.fill(Qt::transparent);
