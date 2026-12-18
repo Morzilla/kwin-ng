@@ -2073,7 +2073,10 @@ public:
     // whether a window belongs above a start's pre-screen (see paintOver())
     bool standsAbove(const Start &start, EffectWindow *shown, EffectWindow *w) const
     {
-        if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()) {
+        // (not one that is hidden: an auto-hidden panel was painted over the pre-screen, where it seemed to stay
+        // out, and could not be clicked since it was not there, 2026-12-18)
+        if (w == shown || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || m_held.contains(w) || !w->window() || w->window()->isInternal()
+            || !w->window()->isShown()) {
             return false;
         }
         return w->isDock() || w->isAppletPopup() || w->isPopupWindow() || w->isTooltip() || w->isMenu() || w->isPopupMenu() || w->isDropdownMenu()
@@ -2098,6 +2101,21 @@ public:
             // beside the pre-screen, that is not there (his screenshot, 2026-12-15). The shadow is not painted over
             // such a window in the first place: see paintWindow().)
             const RectF covered = screen->frameGeometry();
+            // (where such a window is, the pre-screen lets the pointer through to it: the panel, painted over the
+            // pre-screen, could not be clicked, and an auto-hidden one stayed out, 2026-12-18. KWin asks an internal
+            // window's mask whether a point is its own; the mask is in the window's own coordinates, where the title
+            // bar is above 0, so it is all the frame less those windows, or empty, all of it, when none is there.)
+            QRegion through;
+            for (EffectWindow *w : order) {
+                if (standsAbove(start, shown, w)) {
+                    through += QRectF(covered.intersected(w->frameGeometry())).toAlignedRect();
+                }
+            }
+            const QPointF origin = screen->bufferGeometry().topLeft();
+            const QRegion mask = through.isEmpty() ? QRegion() : (QRegion(QRectF(covered).toAlignedRect()) - through).translated(-origin.toPoint());
+            if (start.screen->mask() != mask) {
+                start.screen->setMask(mask);
+            }
             for (EffectWindow *w : order) {
                 const bool above = standsAbove(start, shown, w);
                 // (not the start's own window: once it had come and was the active one it counted as "another window
