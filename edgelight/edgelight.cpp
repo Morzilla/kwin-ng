@@ -21,6 +21,7 @@
 #include <effect/effect.h>
 #include <effect/effecthandler.h>
 #include <effect/effectwindow.h>
+#include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
 #include <opengl/glshader.h>
 #include <opengl/glshadermanager.h>
@@ -37,6 +38,9 @@
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
+#include <QTransform>
+
+#include <epoxy/gl.h>
 
 #include <memory>
 
@@ -78,6 +82,7 @@ public:
             m_runs.remove(w);
             m_new.remove(w);
         });
+        m_clock.start();
         m_tick.setSingleShot(true);
         connect(&m_tick, &QTimer::timeout, this, &EdgeLightEffect::ask);
     }
@@ -103,6 +108,28 @@ public:
         if (EffectWindow *front = effects->activeWindow()) {
             run(front);
         }
+    }
+
+    // the window's colours read after the screen is painted (see sample()): when the glow starts and every 2.5 s
+    bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override
+    {
+        if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
+            return false;
+        }
+        if (m_windowColours) {
+            for (auto it = m_runs.begin(); it != m_runs.end(); ++it) {
+                EffectWindow *w = it.key();
+                if (w->isDeleted() || w->isMinimized() || w->isUserMove() || w->isUserResize()) {
+                    continue;
+                }
+                if (it->sampledAt >= 0 && m_clock.elapsed() - it->sampledAt < 2500) {
+                    continue;
+                }
+                it->sampledAt = m_clock.elapsed();
+                sample(w, *it);
+            }
+        }
+        return true;
     }
 
     bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override
@@ -153,6 +180,13 @@ private:
         std::shared_ptr<GLTexture> halo; // the still glow round the window, made once for its size and colours
         QSize haloSize;
         QColor haloLeft;
+        qint64 haloField = 0; // (the colour field the glow was made with: see sample())
+        // the window's own colours, when the glow takes them ("Colours: window"): a small picture of the colours along
+        // its edges, spread outwards past them, made livelier; window pixels x sx (and y sy), past a band of pad
+        QImage field;
+        qreal sx = 1, sy = 1;
+        int pad = 0;
+        qint64 sampledAt = -1;
         qreal haloGain = 1.0;
     };
     static constexpr qreal HaloReach = 14; // px the still glow reaches out of the window
@@ -180,6 +214,9 @@ private:
         }
         const QColor window = globals->group(QStringLiteral("Colors:Window")).readEntry("BackgroundNormal", QColor(32, 35, 38));
         const bool dark = window.lightnessF() < 0.5;
+        m_dark = dark;
+        // ("oltre che al colore dell'accent, possiamo fare il glow con i colori della finestra?")
+        m_windowColours = common.readEntry("AuroraEdgeLightColours", QString()) == QLatin1String("window");
         const QColor chosen(common.readEntry("AuroraSecondAccent", QString()));
         const qreal hue = accent.hslHueF() < 0 ? 0.58 : accent.hslHueF();
         const qreal saturation = accent.hslSaturationF() < 0.15 ? accent.hslSaturationF() : std::clamp(accent.hslSaturationF() * 1.3, 0.55, 0.90);
@@ -202,6 +239,97 @@ private:
         const qreal g = m_left.greenF() + (m_right.greenF() - m_left.greenF()) * x;
         const qreal b = m_left.blueF() + (m_right.blueF() - m_left.blueF()) * x;
         return QColor::fromRgbF(r + (1 - r) * t, g + (1 - g) * t, b + (1 - b) * t, std::clamp(alpha, 0.0, 1.0));
+    }
+
+    // the light's colour at p (in the window's own coordinates), towards white by t: the window's colours there when the
+    // glow takes them and they have been read, else the accent's gradient across the window
+    QColor colourAt(const Run *run, const QPointF &p, qreal width, qreal t, qreal alpha) const
+    {
+        if (m_windowColours && run && !run->field.isNull()) {
+            const int x = std::clamp(int(p.x() * run->sx + run->pad), 0, run->field.width() - 1);
+            const int y = std::clamp(int(p.y() * run->sy + run->pad), 0, run->field.height() - 1);
+            const QColor c = run->field.pixelColor(x, y);
+            return QColor::fromRgbF(c.redF() + (1 - c.redF()) * t, c.greenF() + (1 - c.greenF()) * t, c.blueF() + (1 - c.blueF()) * t, std::clamp(alpha, 0.0, 1.0));
+        }
+        return tone(std::clamp(p.x() / std::max(1.0, width), 0.0, 1.0), t, alpha);
+    }
+
+    // The window's own colours: drawn once more, off screen, a few dozen pixels wide, through the effects before
+    // this one, as NG Title Tone reads the top of a window; then smoothed, spread out past its edges and made as
+    // lively and as light as Aurora's lights. Where the window has no colour of its own (grey, see-through), the
+    // accent's gradient. Read after the screen is painted (see paintScreen()), not while the window is moved or
+    // resized: the reading paints it through the blur once more, which had the wrong picture behind it then.
+    void sample(EffectWindow *w, Run &run)
+    {
+        const RectF frame = w->frameGeometry();
+        if (frame.width() < 40 || frame.height() < 40) {
+            return;
+        }
+        const qreal s = 48.0 / std::max(frame.width(), frame.height());
+        const QSize size(std::max(4, int(std::ceil(frame.width() * s))), std::max(4, int(std::ceil(frame.height() * s))));
+        std::unique_ptr<GLTexture> texture = GLTexture::allocate(GL_RGBA8, size);
+        if (!texture) {
+            return;
+        }
+        GLFramebuffer target(texture.get());
+        if (!target.valid()) {
+            return;
+        }
+        RenderTarget renderTarget(&target);
+        RenderViewport viewport(frame, s, renderTarget, QPoint());
+        GLFramebuffer::pushFramebuffer(&target);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        WindowPaintData data;
+        const bool drawn = effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
+        GLFramebuffer::popFramebuffer();
+        if (!drawn) {
+            return;
+        }
+        // (a texture's rows run from the bottom up: the picture comes upside down)
+        const QImage shot = texture->toImage().convertToFormat(QImage::Format_ARGB32).flipped(Qt::Vertical);
+        if (shot.isNull()) {
+            return;
+        }
+        if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
+            shot.save(dump + QStringLiteral("/edgelight-window.png"));
+        }
+        // smoothed: the colours of regions, not of letters and icons
+        const QImage smooth = shot.scaled(12, 8, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).scaled(shot.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const int pad = std::max(1, int(std::ceil(HaloReach * s)));
+        QImage field(smooth.width() + 2 * pad, smooth.height() + 2 * pad, QImage::Format_ARGB32);
+        for (int y = 0; y < field.height(); ++y) {
+            for (int x = 0; x < field.width(); ++x) {
+                // (past the edges, the edge's colour: the glow outside the window takes the colour beside it)
+                const QColor c = smooth.pixelColor(std::clamp(x - pad, 0, smooth.width() - 1), std::clamp(y - pad, 0, smooth.height() - 1));
+                const qreal across = std::clamp((x - pad) / qreal(std::max(1, smooth.width() - 1)), 0.0, 1.0);
+                const QColor accent = tone(across, 0.0, 1.0);
+                const qreal hue = c.hslHueF();
+                const qreal weight = hue < 0 ? 0.0 : std::clamp((c.hslSaturationF() - 0.10) * 3.0, 0.0, 1.0) * std::clamp(c.alphaF() * 1.5, 0.0, 1.0);
+                const QColor lively = hue < 0 ? accent : QColor::fromHslF(hue, std::clamp(c.hslSaturationF() * 1.3, 0.45, 0.95), m_dark ? 0.66 : 0.52);
+                field.setPixelColor(x, y, QColor::fromRgbF(accent.redF() + (lively.redF() - accent.redF()) * weight, accent.greenF() + (lively.greenF() - accent.greenF()) * weight,
+                                                           accent.blueF() + (lively.blueF() - accent.blueF()) * weight));
+            }
+        }
+        if (!run.field.isNull() && run.field.size() == field.size()) {
+            // (the same to the eye: kept, so that the glow is not made again for nothing)
+            bool same = true;
+            for (int y = 0; y < field.height() && same; y += 2) {
+                for (int x = 0; x < field.width() && same; x += 2) {
+                    const QRgb a = run.field.pixel(x, y), b = field.pixel(x, y);
+                    same = qAbs(qRed(a) - qRed(b)) <= 6 && qAbs(qGreen(a) - qGreen(b)) <= 6 && qAbs(qBlue(a) - qBlue(b)) <= 6;
+                }
+            }
+            if (same) {
+                return;
+            }
+        }
+        run.field = field;
+        run.sx = smooth.width() / frame.width();
+        run.sy = smooth.height() / frame.height();
+        run.pad = pad;
+        const qreal m = HaloReach + 4;
+        effects->addRepaint(frame.adjusted(-m, -m, m, m));
     }
 
     // the next frame: the parts of the screen where the lights are
@@ -317,7 +445,8 @@ private:
         if (size.isEmpty()) {
             return;
         }
-        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain) {
+        const qint64 fieldKey = m_windowColours ? run.field.cacheKey() : 0;
+        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey) {
             QImage picture(size, QImage::Format_ARGB32_Premultiplied);
             picture.fill(Qt::transparent);
             {
@@ -329,7 +458,13 @@ private:
                 QLinearGradient colours(QPointF(0, 0), QPointF(frame.width(), 0));
                 colours.setColorAt(0, tone(0.0, 0.15, 1.0));
                 colours.setColorAt(1, tone(1.0, 0.15, 1.0));
-                const QBrush brush(colours);
+                QBrush brush(colours);
+                if (m_windowColours && !run.field.isNull()) {
+                    // (the window's colours: the field laid over the glow's place, smoothly scaled up)
+                    brush = QBrush(run.field);
+                    brush.setTransform(QTransform::fromTranslate(-run.pad / run.sx, -run.pad / run.sy).scale(1.0 / run.sx, 1.0 / run.sy));
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                }
                 painter.setBrush(Qt::NoBrush);
                 // out of the window, fading away
                 for (int i = 1; i <= int(M); ++i) {
@@ -357,6 +492,7 @@ private:
             run.haloSize = size;
             run.haloLeft = m_left;
             run.haloGain = m_gain;
+            run.haloField = fieldKey;
         }
         if (!run.halo) {
             return;
@@ -412,6 +548,8 @@ private:
         if (frame.width() < 40 || frame.height() < 40) {
             return RectF();
         }
+        const auto litRun = m_runs.constFind(w);
+        const Run *lit = litRun != m_runs.constEnd() ? &litRun.value() : nullptr;
         const bool maximized = w->window() && w->window()->maximizeMode() == MaximizeFull;
         const qreal radius = maximized ? 0.0 : 14.0; // (Breeze NG's windows, as the outline of ng/auroralights.h)
         const QRectF outline(0.5, 0.5, frame.width() - 1.0, frame.height() - 1.0);
@@ -509,7 +647,7 @@ private:
                     // the glow swells to its middle and dies away at both ends; the first lap grows to its head
                     const qreal a = glow ? strength * std::sin(f * M_PI) : strength * f * f;
                     const qreal white = glow || layer.width > 2.0 ? layer.white : layer.white + 0.6 * f * f;
-                    painter.setPen(QPen(tone(across(points[i]), white, layer.alpha * a), layer.width, Qt::SolidLine, Qt::FlatCap));
+                    painter.setPen(QPen(colourAt(lit, points[i], outline.width(), white, layer.alpha * a), layer.width, Qt::SolidLine, Qt::FlatCap));
                     painter.drawLine(points[i - 1], points[i]);
                 }
             }
@@ -523,8 +661,8 @@ private:
             painter.scale(device.width() / box.width(), device.height() / box.height());
             painter.translate(-box.topLeft());
             QRadialGradient bloom(points.last(), 7.0);
-            bloom.setColorAt(0, tone(across(points.last()), 0.6, 0.60 * strength));
-            bloom.setColorAt(1, tone(across(points.last()), 0.6, 0));
+            bloom.setColorAt(0, colourAt(lit, points.last(), outline.width(), 0.6, 0.60 * strength));
+            bloom.setColorAt(1, colourAt(lit, points.last(), outline.width(), 0.6, 0));
             painter.setPen(Qt::NoPen);
             painter.setBrush(bloom);
             painter.drawEllipse(points.last(), 7.0, 7.0);
@@ -551,6 +689,9 @@ private:
     bool m_on = false;
     bool m_animated = true;
     bool m_pulse = true;
+    bool m_windowColours = false;
+    bool m_dark = true;
+    QElapsedTimer m_clock;
     qreal m_gain = 1.0;
     bool m_dumped = false;
     bool m_dumpedGlow = false;
