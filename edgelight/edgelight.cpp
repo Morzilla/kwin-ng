@@ -153,6 +153,7 @@ private:
         std::shared_ptr<GLTexture> halo; // the still glow round the window, made once for its size and colours
         QSize haloSize;
         QColor haloLeft;
+        qreal haloGain = 1.0;
     };
     static constexpr qreal HaloReach = 14; // px the still glow reaches out of the window
 
@@ -167,6 +168,8 @@ private:
         // (the settings of Breeze NG, "Windows" › "Light round the window": the glow alone, or animated too)
         m_animated = common.readEntry("AuroraEdgeLightAnimated", true);
         m_pulse = common.readEntry("AuroraEdgeLightPulse", true); // ("puoi aggiungere anche un leggero effetto pulse?")
+        // ("metti una opzione anche per l'intensità del glow": 25 to 200 %)
+        m_gain = std::clamp(common.readEntry("AuroraEdgeLightStrength", 100), 25, 200) / 100.0;
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
         KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
@@ -314,7 +317,7 @@ private:
         if (size.isEmpty()) {
             return;
         }
-        if (!run.halo || run.haloSize != size || run.haloLeft != m_left) {
+        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain) {
             QImage picture(size, QImage::Format_ARGB32_Premultiplied);
             picture.fill(Qt::transparent);
             {
@@ -331,19 +334,19 @@ private:
                 // out of the window, fading away
                 for (int i = 1; i <= int(M); ++i) {
                     const qreal t = 1.0 - i / M;
-                    painter.setOpacity(0.20 * t * t);
+                    painter.setOpacity(std::min(1.0, 0.20 * t * t * m_gain));
                     painter.setPen(QPen(brush, 1.0));
                     painter.drawRoundedRect(outline.adjusted(-i, -i, i, i), 14 + i, 14 + i);
                 }
                 // inside it, a little
                 for (int i = 1; i <= 4; ++i) {
                     const qreal t = 1.0 - i / 5.0;
-                    painter.setOpacity(0.10 * t);
+                    painter.setOpacity(std::min(1.0, 0.10 * t * m_gain));
                     painter.setPen(QPen(brush, 1.0));
                     painter.drawRoundedRect(outline.adjusted(i, i, -i, -i), std::max(0.0, 14.0 - i), std::max(0.0, 14.0 - i));
                 }
                 // the edge itself, soft
-                painter.setOpacity(0.38);
+                painter.setOpacity(std::min(1.0, 0.38 * m_gain));
                 painter.setPen(QPen(brush, 1.6));
                 painter.drawRoundedRect(outline, 14, 14);
             }
@@ -353,6 +356,7 @@ private:
             run.halo = GLTexture::upload(picture);
             run.haloSize = size;
             run.haloLeft = m_left;
+            run.haloGain = m_gain;
         }
         if (!run.halo) {
             return;
@@ -447,7 +451,7 @@ private:
             strength = 0.55 * rise * rise * (3.0 - 2.0 * rise);
             glow = true;
         }
-        strength *= opacity;
+        strength *= opacity * m_gain; // (the layers' alphas are kept within 1 by tone())
         if (strength <= 0.01) {
             return RectF();
         }
@@ -547,6 +551,7 @@ private:
     bool m_on = false;
     bool m_animated = true;
     bool m_pulse = true;
+    qreal m_gain = 1.0;
     bool m_dumped = false;
     bool m_dumpedGlow = false;
     QColor m_left = QColor(61, 174, 233);
