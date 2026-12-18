@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# KWin NG: two effects of KWin's for the NG desktop, built against the installed KWin (C++ plugins: they are tied to
+# KWin NG: three effects of KWin's for the NG desktop, built against the installed KWin (C++ plugins: they are tied to
 # its exact version and are built again after every update of it).
 cmake_minimum_required(VERSION 3.16)
 project(kwin-ng VERSION 0.1)
@@ -32,3 +32,8 @@ target_link_libraries(ng_launch PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::
 kcoreaddons_add_plugin(ng_titletone INSTALL_NAMESPACE "kwin/effects/plugins")
 target_sources(ng_titletone PRIVATE titletone/titletone.cpp)
 target_link_libraries(ng_titletone PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::Service KWin::kwin KDecoration3::KDecoration epoxy::epoxy)
+
+# NG Edge Light: a light runs round the edge of a window that takes the focus
+kcoreaddons_add_plugin(ng_edgelight INSTALL_NAMESPACE "kwin/effects/plugins")
+target_sources(ng_edgelight PRIVATE edgelight/edgelight.cpp)
+target_link_libraries(ng_edgelight PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KWin::kwin epoxy::epoxy)
