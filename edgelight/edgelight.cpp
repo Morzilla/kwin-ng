@@ -335,7 +335,8 @@ private:
         for (int y = 0; y < field.height(); ++y) {
             for (int x = 0; x < field.width(); ++x) {
                 // (past the edges, the edge's colour: the glow outside the window takes the colour beside it)
-                const QColor c = smooth.pixelColor(std::clamp(x - pad, 0, smooth.width() - 1), std::clamp(y - pad, 0, smooth.height() - 1));
+                // (a pixel in from the window's own last row, which is its frame's darker edge, or what lies under it)
+                const QColor c = smooth.pixelColor(std::clamp(x - pad, 1, smooth.width() - 2), std::clamp(y - pad, 1, smooth.height() - 2));
                 // The window's own colour there, as light as Aurora's lights, its saturation raised; a grey window a silver
                 // light, never the accent ("mi sembra sia sempre il colore accent": a window with a faint tint, Dolphin's
                 // slate glass at a saturation of 0.11, was taken for grey and given the accent's gradient, the same as
@@ -503,28 +504,26 @@ private:
                 const bool fielded = m_windowColours && !run.field.isNull();
                 const QBrush brush = fielded ? QBrush(Qt::white) : QBrush(colours);
                 painter.setBrush(Qt::NoBrush);
-                // out of the window, fading away
-                for (int i = 1; i <= int(M); ++i) {
-                    const qreal t = 1.0 - i / M;
-                    painter.setOpacity(std::min(1.0, 0.20 * t * t * m_gain));
+                // One light across the edge, at its brightest on it and fading out of the window and, less far, into it:
+                // rings a pixel apart, each as round as the outline at its distance. ("adesso è come se ci fosse un
+                // doppio bordo": the glow outside, a line on the edge and a light inside were drawn apart and did not
+                // meet, a dark pixel between them.) Sharp: a narrow bright line; soft: a wide faint one.
+                const qreal soft = std::clamp((M - 4.0) / 20.0, 0.0, 1.0);
+                const qreal peak = std::min(1.0, (0.42 - 0.22 * soft) * m_gain);
+                const qreal outward = std::max(1.0, M / 2.4); // (how fast it fades out of the window)
+                const qreal inward = 0.8 + 2.2 * soft; // (and into it)
+                const int in = int(std::ceil(inward * 2.5));
+                for (int d = -in; d <= int(M); ++d) {
+                    const qreal spread = d < 0 ? inward : outward;
+                    const qreal a = peak * std::exp(-(d * d) / (2.0 * spread * spread));
+                    if (a < 0.004) {
+                        continue;
+                    }
+                    painter.setOpacity(a);
                     painter.setPen(QPen(brush, 1.0));
-                    painter.drawRoundedRect(outline.adjusted(-i, -i, i, i), 14 + i, 14 + i);
+                    const qreal r = std::max(0.0, 14.0 + d);
+                    painter.drawRoundedRect(outline.adjusted(-d, -d, d, d), r, r);
                 }
-                // how soft the glow is: 0 sharp, 1 as soft as it goes (AuroraEdgeLightSoftness; m_reach 4 to 24 px)
-                const qreal soft = std::clamp((m_reach - 4.0) / 20.0, 0.0, 1.0);
-                // inside it, a little: 2 px when sharp, 8 when soft
-                const int inside = int(std::lround(2 + 6 * soft));
-                for (int i = 1; i <= inside; ++i) {
-                    const qreal t = 1.0 - i / (inside + 1.0);
-                    painter.setOpacity(std::min(1.0, (0.10 + 0.04 * soft) * t * m_gain));
-                    painter.setPen(QPen(brush, 1.0));
-                    painter.drawRoundedRect(outline.adjusted(i, i, -i, -i), std::max(0.0, 14.0 - i), std::max(0.0, 14.0 - i));
-                }
-                // the edge itself: a crisp line when the glow is sharp, a wider faint band when it is soft ("nonostante la
-                // sfumatura al 100%, la linea del bordo è sempre netta": it was 1.6 px at 38 % whatever the softness)
-                painter.setOpacity(std::min(1.0, (0.40 - 0.30 * soft) * m_gain));
-                painter.setPen(QPen(brush, 1.4 + 3.0 * soft));
-                painter.drawRoundedRect(outline, 14, 14);
                 if (fielded) {
                     // the window's colours laid into the white glow, keeping its strength: the field over the glow's
                     // place, smoothly scaled up (a texture as the pens' brush left the glow round it nearly empty)
