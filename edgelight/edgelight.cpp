@@ -575,6 +575,13 @@ private:
             || w->isSpecialWindow() || w->isPopupWindow() || w->isAppletPopup() || w->isOnScreenDisplay()) {
             return;
         }
+        // (nor a window that is not a program's to switch to, or not seen: the XWayland video bridge is a normal X11
+        // window, 640x360 in the middle of the screen and see-through, kept out of the switcher; when it took the
+        // focus after a window was closed, the light ran round an empty rectangle in the middle of the desktop,
+        // 2026-12-19)
+        if (w->isSkipSwitcher() || w->opacity() < 0.05 || w->windowClass().contains(QLatin1String("xwaylandvideobridge"), Qt::CaseInsensitive)) {
+            return;
+        }
         const bool opening = m_new.remove(w);
         if (filling(w) && !(opening && m_animated)) {
             return; // (the glow only round a window of its own size; the first lap for a window just opened)
