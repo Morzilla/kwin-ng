@@ -124,13 +124,34 @@ public:
                 if (w->isDeleted() || w->isMinimized()) {
                     continue;
                 }
-                // (while the window is moved or resized, again and again: what shows through its glass changes as it
-                // goes, "si può far ricalcolare in tempo reale allo spostamento della finestra?")
+                // (while the window is moved or resized: what shows through its glass changes as it goes, "si può far
+                // ricalcolare in tempo reale allo spostamento della finestra?". Not while it is on the move: a reading
+                // stops the graphics card to read the screen back and the glow is drawn again, and every 150 ms on a
+                // large window at 125 % the drag went in jerks, 2026-12-19. The glow it has goes along with it; the
+                // colours are read again when the window is held still a moment, and when it is let go)
                 const bool moving = w->isUserMove() || w->isUserResize();
-                if (it->sampledAt >= 0 && m_clock.elapsed() - it->sampledAt < (moving ? 150 : 2500)) {
+                const qint64 t = m_clock.elapsed();
+                const RectF place = w->frameGeometry();
+                if (moving && place != it->placeSeen) {
+                    it->placeSeen = place;
+                    it->movedAt = t;
+                    it->dirty = true;
+                    // (a frame a moment later: held still, nothing else asks for one)
+                    QTimer::singleShot(StillFor + 20, this, [place] {
+                        effects->addRepaint(place);
+                    });
                     continue;
                 }
-                it->sampledAt = m_clock.elapsed();
+                if (moving) {
+                    if (!it->dirty || t - it->movedAt < StillFor) {
+                        continue;
+                    }
+                } else if (!it->dirty && it->sampledAt >= 0 && t - it->sampledAt < 2500) {
+                    continue;
+                }
+                it->dirty = false;
+                it->placeSeen = place;
+                it->sampledAt = t;
                 sample(renderTarget, viewport, w, *it, !moving);
             }
         }
@@ -177,6 +198,7 @@ private:
     static constexpr int Lap = 1300; // ms for the first lap
     static constexpr int Slow = 9000; // ms for a lap of the glow after it
     static constexpr int Rise = 1200; // ms for the glow to come up once the first lap has faded
+    static constexpr int StillFor = 250; // ms a window being moved is held still before its colours are read again
 
     struct Run {
         QElapsedTimer since;
@@ -193,6 +215,9 @@ private:
         qreal sx = 1, sy = 1;
         int pad = 0;
         qint64 sampledAt = -1;
+        RectF placeSeen; // (where the window was at the last reading or the last move seen)
+        qint64 movedAt = -1;
+        bool dirty = false; // (moved since its colours were read)
         qreal haloGain = 1.0;
     };
     // (how far the still glow reaches out of the window, in px, is a member now: m_reach, from the settings)
