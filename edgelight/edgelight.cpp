@@ -480,7 +480,7 @@ private:
     }
     qreal topLight(const RectF &frame) const
     {
-        return m_shape == Halo ? 0.0 : std::min(72.0, 0.32 * frame.height());
+        return m_shape == Halo ? 0.0 : std::min(44.0, 0.22 * frame.height());
     }
 
     // how much of the light is left, 1 to 0, of a window that lost the focus ("quando una finestra passa in secondo piano,
@@ -635,10 +635,10 @@ private:
                     // outside but a pixel; and the light of the top edge coming down into the title bar, at its
                     // brightest in the middle, as light through glass.
                     const qreal gin = glassIn();
-                    const qreal line = std::min(1.0, 0.70 * m_gain);
-                    const qreal glow = std::min(1.0, 0.26 * m_gain);
+                    const qreal line = std::min(1.0, 0.42 * m_gain);
+                    const qreal glow = std::min(1.0, 0.18 * m_gain);
                     for (int d = -int(std::ceil(gin * 3.0)); d <= 1; ++d) {
-                        const qreal a = d == 1 ? 0.12 * line : d >= -1 ? line * (d == 0 ? 1.0 : 0.55) : glow * std::exp(-(d * d) / (2.0 * gin * gin));
+                        const qreal a = d == 1 ? 0.12 * line : d >= -1 ? line * (d == 0 ? 1.0 : 0.35) : glow * std::exp(-(d * d) / (2.0 * gin * gin));
                         if (a < 0.004) {
                             continue;
                         }
@@ -660,26 +660,26 @@ private:
                         painter.translate(frame.width() / 2, 0);
                         painter.scale(1.0, h / rx);
                         QRadialGradient fall(QPointF(0, 0), rx);
-                        const QColor middle = fielded ? QColor(Qt::white) : tone(0.5, 0.35, 1.0);
+                        const QColor middle = fielded ? QColor(Qt::white) : tone(0.5, 0.0, 1.0);
                         QColor clear = middle;
                         clear.setAlphaF(0);
                         fall.setColorAt(0, middle);
                         fall.setColorAt(0.45, QColor::fromRgbF(middle.redF(), middle.greenF(), middle.blueF(), 0.35));
                         fall.setColorAt(1, clear);
-                        painter.setOpacity(std::min(1.0, (fielded ? 0.34 : 0.48) * m_gain));
+                        painter.setOpacity(std::min(1.0, (fielded ? 0.20 : 0.26) * m_gain));
                         painter.setBrush(fall);
                         painter.drawRect(QRectF(-rx, 0, 2 * rx, rx));
                         painter.restore();
                         // the top edge's own line: bright in the middle, gone at the ends
                         QLinearGradient edge(QPointF(0, 0), QPointF(frame.width(), 0));
-                        const QColor l = fielded ? QColor(Qt::white) : tone(0.0, 0.2, 1.0);
-                        const QColor r = fielded ? QColor(Qt::white) : tone(1.0, 0.2, 1.0);
+                        const QColor l = fielded ? QColor(Qt::white) : tone(0.0, 0.0, 1.0);
+                        const QColor r = fielded ? QColor(Qt::white) : tone(1.0, 0.0, 1.0);
                         edge.setColorAt(0.04, QColor::fromRgbF(l.redF(), l.greenF(), l.blueF(), 0));
                         edge.setColorAt(0.28, l);
-                        edge.setColorAt(0.50, QColor::fromRgbF(1, 1, 1, 1));
+                        edge.setColorAt(0.50, fielded ? QColor(Qt::white) : tone(0.5, 0.0, 1.0));
                         edge.setColorAt(0.72, r);
                         edge.setColorAt(0.96, QColor::fromRgbF(r.redF(), r.greenF(), r.blueF(), 0));
-                        painter.setOpacity(std::min(1.0, 0.85 * m_gain));
+                        painter.setOpacity(std::min(1.0, 0.45 * m_gain));
                         painter.setBrush(edge);
                         painter.drawRect(QRectF(0, 0, frame.width(), 1.5));
                         painter.restore();
