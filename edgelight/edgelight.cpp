@@ -121,8 +121,8 @@ public:
         if (m_windowColours) {
             for (auto it = m_runs.begin(); it != m_runs.end(); ++it) {
                 EffectWindow *w = it.key();
-                if (w->isDeleted() || w->isMinimized()) {
-                    continue;
+                if (w->isDeleted() || w->isMinimized() || it->fadeStart >= 0) {
+                    continue; // (nor for a window whose light is fading out: it no longer has the focus)
                 }
                 // (while the window is moved or resized: what shows through its glass changes as it goes, "si può far
                 // ricalcolare in tempo reale allo spostamento della finestra?". Not while it is on the move: a reading
@@ -166,7 +166,12 @@ public:
             return painted;
         }
         const qint64 now = found->since.elapsed() + found->skip;
-        if (w->isDeleted() || w->isMinimized() || w->isFullScreen() || (now >= Lap && filling(w))) {
+        const qreal fade = fadeLevel(*found);
+        if (w->isDeleted() || w->isMinimized() || w->isFullScreen() || (now >= Lap && filling(w)) || fade <= 0.0) {
+            if (fade <= 0.0 && !w->isDeleted()) {
+                const qreal m = m_reach + 4;
+                effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
+            }
             const RectF last = found->box;
             m_runs.erase(found);
             QTimer::singleShot(0, this, [last] {
@@ -180,16 +185,17 @@ public:
         if (!(mask & PAINT_WINDOW_TRANSFORMED)) {
             if (now >= Lap) {
                 const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
-                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * breath(now) * data.opacity());
+                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * breath(now) * data.opacity() * fade);
             }
             if (m_animated) {
-                found->box = light(viewport, deviceRegion, w, now, data.opacity());
+                found->box = light(viewport, deviceRegion, w, now, data.opacity() * fade);
             }
         }
         // (the glow alone is still once it has come up: nothing to paint again until something else asks)
-        if (!m_tick.isActive() && (m_animated || m_pulse || now < Lap + Rise + 100)) {
-            // (the first lap at every refresh; the slow glow after it a little less often: it hardly moves in between)
-            m_tick.start(now < Lap ? 0 : (m_animated ? 33 : 50));
+        if (!m_tick.isActive() && (m_animated || m_pulse || now < Lap + Rise + 100 || found->fadeStart >= 0)) {
+            // (the first lap and a light fading out at every refresh; the slow glow a little less often: it hardly moves
+            // in between)
+            m_tick.start(now < Lap || found->fadeStart >= 0 ? 0 : (m_animated ? 33 : 50));
         }
         return painted;
     }
@@ -199,6 +205,7 @@ private:
     static constexpr int Slow = 9000; // ms for a lap of the glow after it
     static constexpr int Rise = 1200; // ms for the glow to come up once the first lap has faded
     static constexpr int StillFor = 250; // ms a window being moved is held still before its colours are read again
+    static constexpr int Fade = 700; // ms for the light of a window that lost the focus to fade out
 
     struct Run {
         QElapsedTimer since;
@@ -219,6 +226,7 @@ private:
         qint64 movedAt = -1;
         bool dirty = false; // (moved since its colours were read)
         qreal haloGain = 1.0;
+        qint64 fadeStart = -1; // (m_clock's time the window lost the focus: its light fades out, see fadeLevel())
     };
     // (how far the still glow reaches out of the window, in px, is a member now: m_reach, from the settings)
 
@@ -405,7 +413,9 @@ private:
         // (a window minimised or gone is not painted, and would not end its run there)
         const QList<EffectWindow *> running = m_runs.keys();
         for (EffectWindow *w : running) {
-            if (w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop()) {
+            const auto found = m_runs.constFind(w);
+            if (w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop()
+                || (found->fadeStart >= 0 && m_clock.elapsed() - found->fadeStart > Fade + 100)) {
                 stop(w);
             }
         }
@@ -415,9 +425,24 @@ private:
         // its new end was cut off and its old one stayed in some buffers and not in others: it flashed on and off
         // (2026-12-18). So: the whole window with its glow while everything changes (the first lap, the glow coming
         // up), then the light's place widened by more than it moves between two frames.
+        bool fading = false;
         for (auto it = m_runs.constBegin(); it != m_runs.constEnd(); ++it) {
             EffectWindow *w = it.key();
             const qint64 now = it->since.elapsed() + it->skip;
+            if (it->fadeStart >= 0) {
+                // (fading out: its glow's band round the window, and the moving light where it was)
+                fading = true;
+                const RectF f = w->frameGeometry();
+                const qreal m = m_reach + 4, in = 8;
+                effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + in));
+                effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
+                effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
+                effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
+                if (!it->box.isEmpty()) {
+                    effects->addRepaint(it->box.adjusted(-32 - m_reach, -32 - m_reach, 32 + m_reach, 32 + m_reach));
+                }
+                continue;
+            }
             if (now < Lap + Rise + 100 || it->box.isEmpty()) {
                 const qreal m = m_reach + 24;
                 effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
@@ -435,6 +460,38 @@ private:
                     effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
                 }
             }
+        }
+        // (a window wholly covered is not painted and would not ask again itself: its fade still has to end)
+        if (fading && !m_tick.isActive()) {
+            m_tick.start(16);
+        }
+    }
+
+    // how much of the light is left, 1 to 0, of a window that lost the focus ("quando una finestra passa in secondo piano,
+    // il filo di luce possiamo farlo sfumare?", 2026-12-19: it went out at once)
+    qreal fadeLevel(const Run &run) const
+    {
+        if (run.fadeStart < 0) {
+            return 1.0;
+        }
+        const qreal t = std::clamp(1.0 - (m_clock.elapsed() - run.fadeStart) / qreal(Fade), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    // the window lost the focus: its light fades out, then its run ends (in paintWindow(), or in ask() if it is not seen)
+    void fadeOut(EffectWindow *w)
+    {
+        const auto found = m_runs.find(w);
+        if (found == m_runs.end() || found->fadeStart >= 0) {
+            return;
+        }
+        if (w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop()) {
+            stop(w);
+            return;
+        }
+        found->fadeStart = m_clock.elapsed();
+        if (!m_tick.isActive()) {
+            m_tick.start(0);
         }
     }
 
@@ -584,11 +641,11 @@ private:
 
     void run(EffectWindow *w)
     {
-        // the light of the window that had the focus goes with it
+        // the light of the window that had the focus fades out
         const QList<EffectWindow *> running = m_runs.keys();
         for (EffectWindow *other : running) {
             if (other != w) {
-                stop(other);
+                fadeOut(other);
             }
         }
         readLook(); // (cheap, and the settings may have changed since)
@@ -614,6 +671,15 @@ private:
         const bool opening = m_new.remove(w);
         if (filling(w) && !(opening && m_animated)) {
             return; // (the glow only round a window of its own size; the first lap for a window just opened)
+        }
+        if (const auto back = m_runs.find(w); back != m_runs.end() && back->fadeStart >= 0 && !opening) {
+            // back in front while its light was fading: it comes up again from where it had got to
+            const qreal left = fadeLevel(*back);
+            back->fadeStart = -1;
+            back->since.start();
+            back->skip = Lap + qint64(left * Rise);
+            w->addRepaintFull();
+            return;
         }
         if (m_runs.contains(w) && !opening) {
             return; // (already lit: told twice. A window just opened is told it is in front before it is told it has
