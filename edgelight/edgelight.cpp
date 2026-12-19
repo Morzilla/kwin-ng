@@ -460,9 +460,13 @@ private:
         }
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        // (the projection works in the scaled coordinates of the whole desktop, device ones are the output's own: the
+        // output's place is added, as KWin's own effects do. Missing, the light was drawn far from its window on a
+        // second screen and with a display scale, 2026-12-19; one screen at 0,0 hid it)
+        const QPoint origin = viewport.scaledRenderRect().topLeft() - viewport.renderOffset();
         for (const Rect &r : parts.rects()) {
             QMatrix4x4 mvp = viewport.projectionMatrix();
-            mvp.translate(r.x(), r.y());
+            mvp.translate(r.x() + origin.x(), r.y() + origin.y());
             binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             texture->render(RectF(r.x() - device.x(), r.y() - device.y(), r.width(), r.height()), Region::infinite(), QSizeF(r.width(), r.height()));
         }
