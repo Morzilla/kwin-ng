@@ -216,6 +216,7 @@ private:
         QColor haloLeft;
         qint64 haloField = 0; // (the colour field the glow was made with: see sample())
         qreal haloReach = 0;
+        int haloShape = -1;
         // the window's own colours, when the glow takes them ("Colours: window"): a small picture of the colours along
         // its edges, spread outwards past them, made livelier; window pixels x sx (and y sy), past a band of pad
         QImage field;
@@ -246,6 +247,11 @@ private:
         // ("puoi anche mettere una opzione per il blur/sfumatura del bagliore?": 0 to 100 %, how far the glow spreads and
         // how slowly it fades, from about 4 px to about 24 px; 50 % is the 14 px it had)
         m_reach = 4.0 + 20.0 * std::clamp(common.readEntry("AuroraEdgeLightSoftness", 50), 0, 100) / 100.0;
+        // the light's shape ("prova A+B, come effetto aggiuntivo", 2026-12-19, mock-up G): "halo" round the window, as it
+        // was; "glass", inside the glass: a line on the edge, a light coming a little way in, and light coming down into
+        // the title bar from its top edge; "both"
+        const QString shape = common.readEntry("AuroraEdgeLightShape", QStringLiteral("halo"));
+        m_shape = shape == QLatin1String("glass") ? Glass : shape == QLatin1String("both") ? Both : Halo;
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
         KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
@@ -433,8 +439,8 @@ private:
                 // (fading out: its glow's band round the window, and the moving light where it was)
                 fading = true;
                 const RectF f = w->frameGeometry();
-                const qreal m = m_reach + 4, in = 8;
-                effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + in));
+                const qreal m = m_reach + 4, in = std::max(8.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(f) + 2);
+                effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + top));
                 effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
                 effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
                 effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
@@ -453,8 +459,8 @@ private:
                 if (m_pulse) {
                     // (the glow breathes: its band round the window, not the window's inside)
                     const RectF f = w->frameGeometry();
-                    const qreal m = m_reach + 4, in = 8;
-                    effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + in));
+                    const qreal m = m_reach + 4, in = std::max(8.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(f) + 2);
+                    effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + top));
                     effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
                     effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
                     effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
@@ -465,6 +471,16 @@ private:
         if (fading && !m_tick.isActive()) {
             m_tick.start(16);
         }
+    }
+
+    // the glass shape: how far its light comes into the window, and how far the light from the top edge comes down
+    qreal glassIn() const
+    {
+        return m_shape == Halo ? 0.0 : 5.0 + 0.5 * m_reach;
+    }
+    qreal topLight(const RectF &frame) const
+    {
+        return m_shape == Halo ? 0.0 : std::min(72.0, 0.32 * frame.height());
     }
 
     // how much of the light is left, 1 to 0, of a window that lost the focus ("quando una finestra passa in secondo piano,
@@ -574,7 +590,8 @@ private:
             return;
         }
         const qint64 fieldKey = m_windowColours ? run.field.cacheKey() : 0;
-        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey || run.haloReach != m_reach) {
+        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey || run.haloReach != m_reach
+            || run.haloShape != int(m_shape)) {
             QImage picture(size, QImage::Format_ARGB32_Premultiplied);
             picture.fill(Qt::transparent);
             {
@@ -599,16 +616,74 @@ private:
                 const qreal outward = std::max(1.0, M / 2.4); // (how fast it fades out of the window)
                 const qreal inward = 0.8 + 2.2 * soft; // (and into it)
                 const int in = int(std::ceil(inward * 2.5));
-                for (int d = -in; d <= int(M); ++d) {
-                    const qreal spread = d < 0 ? inward : outward;
-                    const qreal a = peak * std::exp(-(d * d) / (2.0 * spread * spread));
-                    if (a < 0.004) {
-                        continue;
+                if (m_shape != Glass) {
+                    for (int d = -in; d <= int(M); ++d) {
+                        const qreal spread = d < 0 ? inward : outward;
+                        const qreal a = peak * std::exp(-(d * d) / (2.0 * spread * spread));
+                        if (a < 0.004) {
+                            continue;
+                        }
+                        painter.setOpacity(a);
+                        painter.setPen(QPen(brush, 1.0));
+                        const qreal r = std::max(0.0, 14.0 + d);
+                        painter.drawRoundedRect(outline.adjusted(-d, -d, d, d), r, r);
                     }
-                    painter.setOpacity(a);
-                    painter.setPen(QPen(brush, 1.0));
-                    const qreal r = std::max(0.0, 14.0 + d);
-                    painter.drawRoundedRect(outline.adjusted(-d, -d, d, d), r, r);
+                }
+                if (m_shape != Halo) {
+                    // The glass shape (mock-up G, "più integrato nella finestra"): the light lives in the glass's
+                    // thickness, not round it. A line on the edge, a light fading a little way into the window, nothing
+                    // outside but a pixel; and the light of the top edge coming down into the title bar, at its
+                    // brightest in the middle, as light through glass.
+                    const qreal gin = glassIn();
+                    const qreal line = std::min(1.0, 0.70 * m_gain);
+                    const qreal glow = std::min(1.0, 0.26 * m_gain);
+                    for (int d = -int(std::ceil(gin * 3.0)); d <= 1; ++d) {
+                        const qreal a = d == 1 ? 0.12 * line : d >= -1 ? line * (d == 0 ? 1.0 : 0.55) : glow * std::exp(-(d * d) / (2.0 * gin * gin));
+                        if (a < 0.004) {
+                            continue;
+                        }
+                        painter.setOpacity(a);
+                        painter.setPen(QPen(brush, 1.0));
+                        const qreal r = std::max(0.0, 14.0 + d);
+                        painter.drawRoundedRect(outline.adjusted(-d, -d, d, d), r, r);
+                    }
+                    const qreal h = topLight(frame);
+                    if (h > 4) {
+                        painter.save();
+                        QPainterPath inside;
+                        inside.addRoundedRect(QRectF(0, 0, frame.width(), frame.height()), 14, 14);
+                        painter.setClipPath(inside);
+                        painter.setPen(Qt::NoPen);
+                        const qreal rx = 0.42 * frame.width();
+                        // (an ellipse: a round gradient squeezed to the light's height)
+                        painter.save();
+                        painter.translate(frame.width() / 2, 0);
+                        painter.scale(1.0, h / rx);
+                        QRadialGradient fall(QPointF(0, 0), rx);
+                        const QColor middle = fielded ? QColor(Qt::white) : tone(0.5, 0.35, 1.0);
+                        QColor clear = middle;
+                        clear.setAlphaF(0);
+                        fall.setColorAt(0, middle);
+                        fall.setColorAt(0.45, QColor::fromRgbF(middle.redF(), middle.greenF(), middle.blueF(), 0.35));
+                        fall.setColorAt(1, clear);
+                        painter.setOpacity(std::min(1.0, (fielded ? 0.34 : 0.48) * m_gain));
+                        painter.setBrush(fall);
+                        painter.drawRect(QRectF(-rx, 0, 2 * rx, rx));
+                        painter.restore();
+                        // the top edge's own line: bright in the middle, gone at the ends
+                        QLinearGradient edge(QPointF(0, 0), QPointF(frame.width(), 0));
+                        const QColor l = fielded ? QColor(Qt::white) : tone(0.0, 0.2, 1.0);
+                        const QColor r = fielded ? QColor(Qt::white) : tone(1.0, 0.2, 1.0);
+                        edge.setColorAt(0.04, QColor::fromRgbF(l.redF(), l.greenF(), l.blueF(), 0));
+                        edge.setColorAt(0.28, l);
+                        edge.setColorAt(0.50, QColor::fromRgbF(1, 1, 1, 1));
+                        edge.setColorAt(0.72, r);
+                        edge.setColorAt(0.96, QColor::fromRgbF(r.redF(), r.greenF(), r.blueF(), 0));
+                        painter.setOpacity(std::min(1.0, 0.85 * m_gain));
+                        painter.setBrush(edge);
+                        painter.drawRect(QRectF(0, 0, frame.width(), 1.5));
+                        painter.restore();
+                    }
                 }
                 if (fielded) {
                     // the window's colours laid into the white glow, keeping its strength: the field over the glow's
@@ -628,6 +703,7 @@ private:
             run.haloGain = m_gain;
             run.haloField = fieldKey;
             run.haloReach = m_reach;
+            run.haloShape = int(m_shape);
         }
         if (!run.halo) {
             return;
@@ -847,6 +923,8 @@ private:
     QElapsedTimer m_clock;
     qreal m_gain = 1.0;
     qreal m_reach = 14; // px the still glow reaches out of the window (AuroraEdgeLightSoftness)
+    enum Shape { Halo, Glass, Both };
+    Shape m_shape = Halo;
     bool m_dumped = false;
     bool m_dumpedGlow = false;
     QColor m_left = QColor(61, 174, 233);
