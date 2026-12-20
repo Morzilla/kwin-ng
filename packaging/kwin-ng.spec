@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: CC0-1.0
-%global commit      5da32bf1181ad5c6e49881fc7352ecf205b8129b
+%global commit      9847a89bb4f4bbeb43e2a74ff2e312ed7da5bd47
 %global shortcommit %(c=%{commit}; echo ${c:0:7})
-%global snapdate    202612180958
+%global snapdate    202612201720
 # snapdate: date and time of the commit (YYYYMMDDHHMM), so that two snapshots of one day sort in order
 
 # The effects are C++ plugins of KWin's: they use what KWin keeps for itself, and are good for the one version of
@@ -64,6 +64,7 @@ it. They come with the next login.
 %cmake_install
 test -f %{buildroot}%{ngplugins}/kwin/effects/plugins/ng_launch.so
 test -f %{buildroot}%{ngplugins}/kwin/effects/plugins/ng_titletone.so
+test -f %{buildroot}%{ngplugins}/kwin/effects/plugins/ng_edgelight.so
 # the script that shows KWin the effects, for the KWin this package was built with
 built=$(rpm -q --qf '%%{VERSION}' kwin-devel)
 mkdir -p %{buildroot}%{_sysconfdir}/xdg/plasma-workspace/env
@@ -82,6 +83,9 @@ SCRIPT
 %{_sysconfdir}/xdg/plasma-workspace/env/kwin-ng.sh
 
 %changelog
+* Sun Dec 20 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612201720git9847a89-1
+- NG Edge Light: a light round the window in front (Aurora), fading out when the window goes to the background; halo, glass or both shapes
+
 * Fri Dec 18 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612180958git5da32bf-1
 - Launch: a panel over the pre-screen can be clicked; a hidden panel is no longer drawn over it
 
