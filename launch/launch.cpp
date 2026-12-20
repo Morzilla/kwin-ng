@@ -2282,8 +2282,10 @@ public:
             const qreal eased = t * t * (3.0 - 2.0 * t);
             const float left = float(1.0 - eased);
             ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
+            // (device coordinates are the output's own, the projection the whole desktop's, scaled: see NG Edge Light)
+            const QPoint origin = viewport.scaledRenderRect().topLeft() - viewport.renderOffset();
             QMatrix4x4 mvp = viewport.projectionMatrix();
-            mvp.translate(device.x(), device.y());
+            mvp.translate(device.x() + origin.x(), device.y() + origin.y());
             binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(left, left, left, left));
             glEnable(GL_BLEND);
