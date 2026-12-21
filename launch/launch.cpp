@@ -986,6 +986,27 @@ private:
         return nullptr;
     }
 
+    // The start a window belongs to. A program started with a token hands it on to the window it opens, which asks
+    // with it to be activated, and KWin keeps it on the window when that comes before the window has drawn
+    // (Window::activationToken): then that start is the window's, whatever the window is called. Slack's launcher is
+    // "slack" and its window "Slack", a program can open its window under another desktop file, two programs can name
+    // one icon: by the token none of that matters. A window with no token (an X11 one, a program that does not pass
+    // it on, a window that asked after it had drawn) is taken by its program's name, as before.
+    Start *startOf(const Window *window)
+    {
+        if (!window) {
+            return nullptr;
+        }
+        if (const QString token = window->activationToken(); !token.isEmpty()) {
+            for (Start &start : m_starts) {
+                if (start.token == token) {
+                    return &start;
+                }
+            }
+        }
+        return find(programOf(window));
+    }
+
     Start *begin(const QString &token, const QString &program, const QIcon &icon, const QString &name = QString(), const QStringList &categories = {})
     {
         end(token, QString());
@@ -1431,7 +1452,7 @@ private:
             return;
         }
         auto early = [this, window] {
-            Start *start = find(programOf(window));
+            Start *start = startOf(window);
             Window *screen = start ? windowOf(*start) : nullptr;
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
@@ -1520,8 +1541,8 @@ private:
         QTimer::singleShot(0, this, [this] {
             guard();
         });
-        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window)));
-        Start *start = find(programOf(window));
+        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5, token \"%6\"").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window), window->activationToken()));
+        Start *start = startOf(window);
         if (!start) {
             return;
         }
@@ -1621,7 +1642,7 @@ private:
         // would take the focus from where the user is; the program's own request, when it comes, is KWin's to judge)
         if (!start->over && (dragged || unseen || !elsewhere(*start, window)) && waylandServer() && waylandServer()->xdgActivationIntegration() && window->surface()) {
             waylandServer()->xdgActivationIntegration()->activateSurface(window->surface(), token);
-            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(find(programOf(window)) && find(programOf(window))->over));
+            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(startOf(window) && startOf(window)->over));
         }
         // The window is made the active one here, before the drag is handed to it: a window that is being moved
         // cannot be given the focus (tried four times in a second during a drag, 2026-12-14: none took, the one at
