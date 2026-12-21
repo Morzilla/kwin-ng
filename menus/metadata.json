@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Menus open and close at once, without fading, so they appear together with the button they belong to",
+        "Description[it]": "I menu si aprono e si chiudono subito, senza dissolvenza, così compaiono insieme al pulsante da cui vengono",
+        "EnabledByDefault": true,
+        "Id": "ng_menus",
+        "License": "GPL",
+        "Name": "NG Menus",
+        "Name[it]": "NG Menus"
+    }
+}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# KWin NG: three effects of KWin's for the NG desktop, built against the installed KWin (C++ plugins: they are tied to
+# KWin NG: four effects of KWin's for the NG desktop, built against the installed KWin (C++ plugins: they are tied to
 # its exact version and are built again after every update of it).
 cmake_minimum_required(VERSION 3.16)
 project(kwin-ng VERSION 0.1)
@@ -37,3 +37,8 @@ target_link_libraries(ng_titletone PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF
 kcoreaddons_add_plugin(ng_edgelight INSTALL_NAMESPACE "kwin/effects/plugins")
 target_sources(ng_edgelight PRIVATE edgelight/edgelight.cpp)
 target_link_libraries(ng_edgelight PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KWin::kwin epoxy::epoxy)
+
+# NG Menus: menus open and close at once, together with their button
+kcoreaddons_add_plugin(ng_menus INSTALL_NAMESPACE "kwin/effects/plugins")
+target_sources(ng_menus PRIVATE menus/menus.cpp)
+target_link_libraries(ng_menus PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KWin::kwin)
