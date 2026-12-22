@@ -17,6 +17,9 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <KConfig>
+#include <KConfigGroup>
+#include <QCryptographicHash>
 #include <QSettings>
 #include <QImage>
 #include <QStandardPaths>
@@ -233,6 +236,12 @@ bool TitleToneEffect::settled(const EffectWindow *window, const Watched &state) 
 
 namespace
 {
+// a row at another width
+QImage fitted(const QImage &tone, int width)
+{
+    return tone.isNull() || tone.width() == width ? tone : tone.scaled(width, tone.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
 // two readings that say the same: both nothing, or the same width and nearly the same colours
 bool agree(const QImage &a, const QImage &b)
 {
@@ -415,8 +424,10 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     // header), and each such reading took the title bar back to the theme's colour and up again, 2026-12-15. A reading
     // that agrees with what was kept settles it; after those seconds the readings decide, as for any window.
     if (state.fromKept) {
-        if (agree(tone, state.tone)) {
+        // (a window made larger since it came, maximized for one, has the same row at another width)
+        if (agree(tone, tone.isNull() ? state.tone : fitted(state.tone, tone.width()))) {
             state.fromKept = false;
+            judge(window, true);
         } else if (m_clock.elapsed() - state.born < Young) {
             state.unsure = QImage();
             state.confirming = false;
@@ -425,6 +436,7 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
             return;
         } else {
             state.fromKept = false;
+            judge(window, false);
         }
     }
     if (state.trustNow) {
@@ -518,6 +530,10 @@ void TitleToneEffect::tell(EffectWindow *window, Watched &state, const QImage &t
 // window the moment it comes; the readings then go on as ever and correct it if the program has changed its look.
 // What is kept is thrown away after thirty days, and when the program's own files are newer than it (an update of the
 // program: its executable or its desktop file changed), asked for 2026-12-15.
+// All of it is thrown away when the look changes (colours, accent, style, Breeze NG's settings): a program's row under
+// the dark theme is wrong under the light one. And nothing is kept for a program whose top is another at every start
+// (Elisa's header takes the colours of the cover), where the old row stood for seconds over the new header: those in
+// the list TitleToneFresh, and those whose kept row was found wrong twice in a row. Asked for 2026-12-22.
 
 namespace
 {
@@ -535,6 +551,53 @@ QString programOf(const EffectWindow *window)
         return QString();
     }
     return name;
+}
+
+// The row of a program is that of its main window: a dialog's top is often another one, and was kept in its place.
+bool speaksForProgram(EffectWindow *window)
+{
+    return window && window->isNormalWindow() && !window->isModal() && !window->transientFor();
+}
+
+const int Unsteady = 2; // so many starts in a row with the wrong row kept, and the program is taken as changing each time
+
+// the programs always read anew: breezengrc, [Common] TitleToneFresh, by the names of their desktop files
+bool readAnew(const QString &program)
+{
+    const KConfig look(QStringLiteral("breezengrc"), KConfig::SimpleConfig);
+    const QStringList names = look.group(QStringLiteral("Common")).readEntry("TitleToneFresh", QStringList{QStringLiteral("org.kde.elisa")});
+    return names.contains(program, Qt::CaseInsensitive);
+}
+
+// what the colours of the programs depend on, as one short text: another look, another text
+QString presentLook()
+{
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    const auto add = [&hash](const QString &text) {
+        hash.addData(text.toUtf8());
+        hash.addData(QByteArrayView("\n"));
+    };
+    const auto addAll = [&add](const KConfigGroup &group, const QString &except = QString()) {
+        const QMap<QString, QString> entries = group.entryMap();
+        for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+            if (it.key() != except) {
+                add(group.name() + QLatin1Char('/') + it.key() + QLatin1Char('=') + it.value());
+            }
+        }
+    };
+    const KConfig globals(QStringLiteral("kdeglobals"), KConfig::CascadeConfig);
+    const KConfigGroup general = globals.group(QStringLiteral("General"));
+    add(general.readEntry("ColorScheme", QString()));
+    add(general.readEntry("AccentColor", QString()));
+    const KConfigGroup kde = globals.group(QStringLiteral("KDE"));
+    add(kde.readEntry("widgetStyle", QString()));
+    add(kde.readEntry("LookAndFeelPackage", QString()));
+    for (const char *name : {"Colors:Window", "Colors:View", "Colors:Header"}) {
+        addAll(globals.group(QString::fromLatin1(name)));
+    }
+    const KConfig ng(QStringLiteral("breezengrc"), KConfig::SimpleConfig);
+    addAll(ng.group(QStringLiteral("Common")), QStringLiteral("TitleToneFresh"));
+    return QString::fromLatin1(hash.result().toHex());
 }
 
 // when the program's own files last changed: its executable, or its desktop file (seconds; 0 when neither is found)
@@ -559,22 +622,89 @@ qint64 programChanged(const QString &program)
 }
 }
 
+// With another look than the one the rows were read under, none of them is good any more. Asked when a row is to be
+// used or written, not at the moment of the change: nothing is needed before that.
+void TitleToneEffect::followLook(QSettings &index)
+{
+    const QString look = presentLook();
+    if (index.value(QStringLiteral("look")).toString() == look) {
+        return;
+    }
+    if (Chatty) {
+        qWarning() << "ng_titletone: another look, nothing kept is used";
+    }
+    // (which programs change at every start does not depend on the look: that much stays known, as long as it would have)
+    QHash<QString, QVariant> unsteady;
+    const QStringList programs = index.childGroups();
+    for (const QString &program : programs) {
+        if (index.value(program + QStringLiteral("/wrong"), 0).toInt() >= Unsteady) {
+            unsteady.insert(program, index.value(program + QStringLiteral("/kept")));
+        }
+    }
+    index.clear();
+    index.setValue(QStringLiteral("look"), look);
+    for (auto it = unsteady.constBegin(); it != unsteady.constEnd(); ++it) {
+        index.setValue(it.key() + QStringLiteral("/kept"), it.value());
+        index.setValue(it.key() + QStringLiteral("/wrong"), Unsteady);
+    }
+    m_kept.clear();
+    QDir folder(toneFolder());
+    const QStringList rows = folder.entryList({QStringLiteral("*.png")}, QDir::Files);
+    for (const QString &row : rows) {
+        folder.remove(row);
+    }
+    for (Watched &state : m_windows) {
+        state.fromKept = false; // (what they were told was of the look before: the readings decide)
+    }
+}
+
+// whether the row kept from the program's last start was right for this one
+void TitleToneEffect::judge(EffectWindow *window, bool right)
+{
+    const QString program = programOf(window);
+    if (program.isEmpty()) {
+        return;
+    }
+    QSettings index(toneFolder() + QStringLiteral("/index.conf"), QSettings::IniFormat);
+    const QString key = program + QStringLiteral("/wrong");
+    const int before = index.value(key, 0).toInt();
+    const int wrong = right ? 0 : before + 1;
+    if (wrong != before) {
+        index.setValue(key, wrong);
+    }
+    if (Chatty) {
+        qWarning().noquote() << "ng_titletone:" << program << (right ? QStringLiteral("the row kept was right") : QStringLiteral("the row kept was wrong, %1 in a row").arg(wrong));
+    }
+    if (wrong >= Unsteady) {
+        // (for as long as the entry lasts: thirty days, or until the program or the look changes)
+        QFile::remove(toneFolder() + QLatin1Char('/') + program + QStringLiteral(".png"));
+        m_kept.remove(program);
+    }
+}
+
 void TitleToneEffect::keep(EffectWindow *window, const QImage &tone)
 {
+    if (!speaksForProgram(window)) {
+        return;
+    }
     // (not the plain dark bar of a window that is showing a film: that is a state of the moment, not the program's look)
     if (!tone.isNull() && tone.width() < 8) {
         return;
     }
     const QString program = programOf(window);
-    if (program.isEmpty() || m_kept.value(program) == tone) {
+    if (program.isEmpty()) {
         return;
     }
-    m_kept.insert(program, tone);
     const QString folder = toneFolder();
     if (!QDir().mkpath(folder)) {
         return;
     }
     QSettings index(folder + QStringLiteral("/index.conf"), QSettings::IniFormat);
+    followLook(index);
+    if ((m_kept.contains(program) && m_kept.value(program) == tone) || readAnew(program) || index.value(program + QStringLiteral("/wrong"), 0).toInt() >= Unsteady) {
+        return;
+    }
+    m_kept.insert(program, tone);
     const QString file = folder + QLatin1Char('/') + program + QStringLiteral(".png");
     if (tone.isNull()) {
         QFile::remove(file); // (a see-through window: the theme's own bar, which is what "nothing kept" gives too)
@@ -591,14 +721,25 @@ void TitleToneEffect::keep(EffectWindow *window, const QImage &tone)
 QImage TitleToneEffect::kept(EffectWindow *window)
 {
     const QString program = programOf(window);
-    if (program.isEmpty()) {
+    if (program.isEmpty() || !speaksForProgram(window)) {
         return QImage();
     }
     const QString folder = toneFolder();
     QSettings index(folder + QStringLiteral("/index.conf"), QSettings::IniFormat);
+    followLook(index);
     const qint64 when = index.value(program + QStringLiteral("/kept"), 0).toLongLong();
     const qint64 now = QDateTime::currentSecsSinceEpoch();
-    if (when <= 0 || now - when > 30 * 24 * 3600 || programChanged(program) > when || index.value(program + QStringLiteral("/none")).toBool()) {
+    if (when <= 0) {
+        return QImage();
+    }
+    const bool fresh = readAnew(program);
+    if (fresh || now - when > 30 * 24 * 3600 || programChanged(program) > when) {
+        index.remove(program); // (with what was learnt about it: it starts anew)
+        QFile::remove(folder + QLatin1Char('/') + program + QStringLiteral(".png"));
+        m_kept.remove(program);
+        return QImage();
+    }
+    if (index.value(program + QStringLiteral("/none")).toBool() || index.value(program + QStringLiteral("/wrong"), 0).toInt() >= Unsteady) {
         return QImage();
     }
     QImage tone(folder + QLatin1Char('/') + program + QStringLiteral(".png"));
@@ -607,9 +748,7 @@ QImage TitleToneEffect::kept(EffectWindow *window)
         return QImage();
     }
     tone = tone.convertToFormat(QImage::Format_RGB32);
-    if (tone.width() != width) {
-        tone = tone.scaled(width, tone.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    }
+    tone = fitted(tone, width);
     m_kept.insert(program, tone);
     return tone;
 }

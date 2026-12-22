@@ -31,7 +31,7 @@ target_link_libraries(ng_launch PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::
 # NG Title Tone: the title bar continues the top of the window
 kcoreaddons_add_plugin(ng_titletone INSTALL_NAMESPACE "kwin/effects/plugins")
 target_sources(ng_titletone PRIVATE titletone/titletone.cpp)
-target_link_libraries(ng_titletone PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::Service KWin::kwin KDecoration3::KDecoration epoxy::epoxy)
+target_link_libraries(ng_titletone PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KF6::Service KWin::kwin KDecoration3::KDecoration epoxy::epoxy)
 
 # NG Edge Light: a light runs round the edge of a window that takes the focus
 kcoreaddons_add_plugin(ng_edgelight INSTALL_NAMESPACE "kwin/effects/plugins")
