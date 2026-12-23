@@ -870,6 +870,7 @@ private:
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
         Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
+        bool placed = false; // the pre-screen is where the program's window goes: remembered, or put there by the user
         RectF expected; // the kind "tile": where the program's window is to go, if a place of it is remembered
         QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
         bool serialKnown = false;
@@ -1290,6 +1291,14 @@ private:
             tell(QStringLiteral("%1: the pre-screen is not a window of the compositor's").arg(start->program));
             return;
         }
+        start->placed = known.isValid();
+        connect(window, &Window::interactiveMoveResizeFinished, this, [this, token = start->token] {
+            for (Start &moved : m_starts) {
+                if (moved.token == token) {
+                    moved.placed = true;
+                }
+            }
+        });
         if (known.isValid()) {
             // (the place remembered is the whole frame's, title bar included)
             window->moveResize(small ? cardAt(RectF(known)) : RectF(known));
@@ -1467,6 +1476,27 @@ private:
             connect(window, &QObject::destroyed, this, [this, window] {
                 m_early.remove(window);
             });
+            // Whose window it is, is known now: of several programs with one icon, this one. Its own place is what counts,
+            // and with none remembered the window opens as large and where it wants to: a program that keeps its place
+            // itself (through KWin, xdg-session-management) was given the default size of the pre-screen at every start
+            // (Settings NG and System Monitor NG, whose icons are also those of KDE's own; his find, 2026-12-23)
+            if (start->kind != Chosen::Tile && !start->placed && !screen->isInteractiveMove() && !screen->isInteractiveResize()) {
+                const QString own = asRemembered(programOf(window));
+                const QRect last = s_chosen.remember ? m_places.value(own).toRect() : QRect();
+                const RectF area = workspace()->clientArea(MaximizeArea, screen);
+                if (!last.isValid() || !area.isValid()) {
+                    tell(QStringLiteral("%1: its window is being made, no place known: left to itself").arg(programOf(window)));
+                    return;
+                }
+                start->placed = true;
+                start->maximized = m_places.value(QStringLiteral("Maximized/") + own).toBool() || (last.width() >= area.width() - 2 && last.height() >= area.height() - 2);
+                RectF inside = start->maximized ? area : RectF(last);
+                inside.setWidth(qMin(inside.width(), area.width()));
+                inside.setHeight(qMin(inside.height(), area.height()));
+                inside.moveLeft(qBound(area.left(), inside.left(), area.right() - inside.width()));
+                inside.moveTop(qBound(area.top(), inside.top(), area.bottom() - inside.height()));
+                screen->moveResize(inside);
+            }
             // (the tile is not the size of a window: the window is told the place expected for it, if there is one)
             const RectF told = start->kind == Chosen::Tile ? start->expected : screen->frameGeometry();
             if (start->kind == Chosen::Tile && !told.isValid()) {
@@ -1632,7 +1662,12 @@ private:
         if (dragged || (small && (screen->isInteractiveMove() || screen->isInteractiveResize()))) {
             screen->endInteractiveMoveResize();
         }
-        const RectF place = small ? start->expected : screen->frameGeometry();
+        // (no place known: the window stays where it came, and the pre-screen goes there to dissolve into it)
+        const bool own = !small && !dragged && !unseen && !start->placed && !start->maximized;
+        const RectF place = small ? start->expected : own ? RectF() : screen->frameGeometry();
+        if (own) {
+            screen->moveResize(window->frameGeometry());
+        }
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
         // a starting entry in place of the program's icon for seconds after the window was closed (2026-12-14). The
@@ -1687,7 +1722,7 @@ private:
             if (window->maximizeMode() != MaximizeFull) {
                 window->setMaximize(true, true);
             }
-        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && (!small || place.isValid())) {
+        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && place.isValid()) {
             window->moveResize(place);
             if (!dragged) {
                 // (and kept there for its first moments: a place it was told earlier, see created(), is still taken
