@@ -10,6 +10,8 @@
 #include <QList>
 #include <QTimer>
 
+class QSettings;
+
 namespace KWin
 {
 
@@ -56,6 +58,8 @@ private:
     bool settled(const EffectWindow *window, const Watched &state) const;
     void keep(EffectWindow *window, const QImage &tone);
     QImage kept(EffectWindow *window);
+    void judge(EffectWindow *window, bool right);
+    void followLook(QSettings &index);
 
     QHash<EffectWindow *, Watched> m_windows;
     QHash<QString, QImage> m_kept; // by program: what was last written, not to write it again

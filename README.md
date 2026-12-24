@@ -79,8 +79,16 @@ What it learns about each program (place, size, whether its window is opaque, ho
 
 NG Title Tone has one switch, `TitleTone` in group `Common` of the same file. So that a program's window has the
 right title bar from its first frame, the last tone of each program is kept in `~/.cache/ng-titletone/` and used
-again at its next start; it is thrown away after thirty days or when the program is updated, and the folder can be
-deleted at any time.
+again at its next start; it is thrown away after thirty days, when the program is updated and, for all the programs,
+when the look changes (colours, accent, style, Breeze NG's settings). The folder can be deleted at any time.
+
+Nothing is kept for programs whose top is another at every start: Elisa, and any program whose kept tone was wrong
+twice in a row. `TitleToneFresh`, in the same group, is the list of those never kept, by the names of their desktop
+files (as it is: `org.kde.elisa`):
+
+```sh
+kwriteconfig6 --file breezengrc --group Common --key TitleToneFresh org.kde.elisa,com.spotify.Client
+```
 
 ## When something is wrong
 

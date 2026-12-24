@@ -36,6 +36,7 @@
 #include <KDecoration3/Decoration>
 #include <KDecoration3/DecorationButton>
 #include <KService>
+#include <KShell>
 #include <KSharedConfig>
 
 #include "auroralights.h" // (ng/auroralights.h: the lights of a window computed and dithered)
@@ -44,7 +45,9 @@
 #include "ngcatalogue.h" // (ng/ngcatalogue.h: the languages of the texts)
 #include "iconink.h" // (ng/iconink.h: an icon of one fixed colour in another)
 
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
@@ -68,6 +71,7 @@
 #include <QRegion>
 #include <QResizeEvent>
 #include <QtMath>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -1148,16 +1152,113 @@ private:
             wait = qMax(wait, 600);
         }
         QTimer::singleShot(wait, this, [this, token] {
-            tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
-            for (Start &start : m_starts) {
-                if (start.token == token && !start.windowCame && !start.screen) {
-                    show(&start);
-                }
-            }
+            moment(token);
         });
         QTimer::singleShot(Longest, this, [this, token] {
             end(token, QStringLiteral("up for too long"));
         });
+    }
+
+    // The moment of the pre-screen has come. When several programs name the icon, by now the one that is starting can
+    // be told: its process is there.
+    void moment(const QString &token, bool again = false)
+    {
+        tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
+        for (Start &start : m_starts) {
+            if (start.token != token || start.windowCame || start.screen) {
+                continue;
+            }
+            if (!start.sure) {
+                int more = 0;
+                if (recognise(&start)) {
+                    // (its habits are known only now: the waits are those of started())
+                    const int took = m_places.value(QStringLiteral("Took/") + start.program, -1).toInt();
+                    int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
+                    if (!start.before.isEmpty()) {
+                        wait = qMax(wait, 600);
+                    }
+                    more = wait - int(start.since.elapsed());
+                } else if (!again) {
+                    more = 100; // (a slow machine: the process may not be there yet; looked for once more)
+                }
+                if (more > 0) {
+                    QTimer::singleShot(more, this, [this, token] {
+                        moment(token, true);
+                    });
+                    return;
+                }
+            }
+            show(&start);
+            return;
+        }
+    }
+
+    // Which of the programs with one icon this start is of. The process that was started has the start's token in its
+    // environment, and runs in a unit of systemd named after its desktop file (app-NAME@ID.service, app-NAME-PID.scope);
+    // without systemd its command is compared with those of the programs. Settings NG and System Monitor NG have the
+    // icons of KDE's own: with both seen here before, their pre-screen was always the plain one, 900x600, and jumped to
+    // the size of the window when that came (his find, 2026-12-24).
+    bool recognise(Start *start)
+    {
+        const QByteArray wanted = "XDG_ACTIVATION_TOKEN=" + start->token.toUtf8();
+        if (start->token.isEmpty()) {
+            return false;
+        }
+        const auto contents = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        QList<qint64> processes;
+        const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted);
+        for (const QString &entry : entries) {
+            bool number = false;
+            const qint64 pid = entry.toLongLong(&number);
+            if (number) {
+                processes.append(pid);
+            }
+        }
+        std::sort(processes.begin(), processes.end(), std::greater<>()); // (the newest first, as a rule)
+        for (const qint64 pid : std::as_const(processes)) {
+            const QString folder = QStringLiteral("/proc/%1/").arg(pid);
+            if (!contents(folder + QStringLiteral("environ")).split('\0').contains(wanted)) {
+                continue;
+            }
+            QString unit = QString::fromUtf8(contents(folder + QStringLiteral("cgroup"))).trimmed().section(QLatin1Char('/'), -1);
+            unit.replace(QLatin1String("\\x2d"), QLatin1String("-"));
+            const QString command = QString::fromUtf8(contents(folder + QStringLiteral("cmdline")).split('\0').value(0)).section(QLatin1Char('/'), -1);
+            KService::Ptr found;
+            int byCommand = 0;
+            for (const QString &entry : std::as_const(start->alike)) {
+                const KService::Ptr service = KService::serviceByDesktopName(entry);
+                if (!service) {
+                    continue;
+                }
+                if (unit.startsWith(QStringLiteral("app-%1@").arg(entry)) || unit.startsWith(QStringLiteral("app-%1-%2.").arg(entry).arg(pid))) {
+                    found = service;
+                    byCommand = 1;
+                    break;
+                }
+                if (!command.isEmpty() && KShell::splitArgs(service->exec()).value(0).section(QLatin1Char('/'), -1) == command) {
+                    found = service;
+                    ++byCommand;
+                }
+            }
+            if (!found || byCommand != 1) {
+                continue; // (a helper on the way to the program, or two programs with one command)
+            }
+            start->program = asRemembered(found->desktopEntryName());
+            start->name = found->name();
+            start->shape = shapeOf(found->desktopEntryName(), found->categories());
+            start->sure = true;
+            // (the windows open before are looked at again: those of the other programs do not count)
+            const QStringList alike = std::exchange(start->alike, {});
+            start->before.clear();
+            keepBefore(start);
+            start->alike = alike;
+            tell(QStringLiteral("%1: known by its process %2, after %3 ms").arg(start->program).arg(pid).arg(start->since.elapsed()));
+            return true;
+        }
+        return false;
     }
 
     void over(const QString &token)
