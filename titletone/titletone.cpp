@@ -307,7 +307,16 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     WindowPaintData data;
+    // (Drawn as a transformed window, the blur leaves it alone, unless another effect asked for it always: then it kept
+    // this strip for the background of the window, and the window flickered. Not asked for while it is read.)
+    const QVariant blurred = window->data(WindowForceBlurRole);
+    if (blurred.toBool()) {
+        window->setData(WindowForceBlurRole, QVariant());
+    }
     const bool drawn = effects->drawWindow(stripTarget, stripViewport, window, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
+    if (blurred.toBool()) {
+        window->setData(WindowForceBlurRole, blurred);
+    }
     GLFramebuffer::popFramebuffer();
     if (!drawn) {
         return;

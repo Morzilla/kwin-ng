@@ -2500,6 +2500,11 @@ public:
         bool grows = !m_growing.isEmpty();
         for (auto it = m_growing.begin(); it != m_growing.end();) {
             if (it->since.elapsed() >= GrowTime) {
+                // (in its place and whole, it is blurred as any window. Asked for longer, the blur also went along with
+                // whoever draws the window off screen, NG Title Tone at every reading: on a screen of 10 bits a colour
+                // the blur then threw away what it knew of the background, and until all of it was painted again the
+                // desktop showed clear through the glass, time after time, 2026-12-25)
+                it.key()->setData(WindowForceBlurRole, QVariant());
                 it = m_growing.erase(it);
             } else {
                 ++it;
