@@ -36,6 +36,7 @@
 #include <KDecoration3/Decoration>
 #include <KDecoration3/DecorationButton>
 #include <KService>
+#include <KShell>
 #include <KSharedConfig>
 
 #include "auroralights.h" // (ng/auroralights.h: the lights of a window computed and dithered)
@@ -44,7 +45,9 @@
 #include "ngcatalogue.h" // (ng/ngcatalogue.h: the languages of the texts)
 #include "iconink.h" // (ng/iconink.h: an icon of one fixed colour in another)
 
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
@@ -68,6 +71,7 @@
 #include <QRegion>
 #include <QResizeEvent>
 #include <QtMath>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -857,7 +861,8 @@ private:
         QString token;
         QString program; // the desktop file's name, as windows tell it
         QStringList alike; // all the programs that name the start's icon, when they are several: it may be any of them
-        bool sure = true; // "program" is the one that is starting, not a guess among those (see started())
+        bool sure = true; // "program" is the one that is starting, or the likeliest of those (see started())
+        bool recognised = false; // of several, the one that is starting was told by its process (see recognise())
         QString name;
         QIcon icon;
         QPointer<PreScreen> screen;
@@ -870,6 +875,8 @@ private:
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
         Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
+        bool placed = false; // the pre-screen is where the program's window goes: remembered, or put there by the user
+        bool byHand = false; // put there by the user
         RectF expected; // the kind "tile": where the program's window is to go, if a place of it is remembered
         QPointF from; // where the pointer was then (the kind "grow" comes out of that point)
         bool serialKnown = false;
@@ -984,6 +991,27 @@ private:
             }
         }
         return nullptr;
+    }
+
+    // The start a window belongs to. A program started with a token hands it on to the window it opens, which asks
+    // with it to be activated, and KWin keeps it on the window when that comes before the window has drawn
+    // (Window::activationToken): then that start is the window's, whatever the window is called. Slack's launcher is
+    // "slack" and its window "Slack", a program can open its window under another desktop file, two programs can name
+    // one icon: by the token none of that matters. A window with no token (an X11 one, a program that does not pass
+    // it on, a window that asked after it had drawn) is taken by its program's name, as before.
+    Start *startOf(const Window *window)
+    {
+        if (!window) {
+            return nullptr;
+        }
+        if (const QString token = window->activationToken(); !token.isEmpty()) {
+            for (Start &start : m_starts) {
+                if (start.token == token) {
+                    return &start;
+                }
+            }
+        }
+        return find(programOf(window));
     }
 
     Start *begin(const QString &token, const QString &program, const QIcon &icon, const QString &name = QString(), const QStringList &categories = {})
@@ -1126,16 +1154,115 @@ private:
             wait = qMax(wait, 600);
         }
         QTimer::singleShot(wait, this, [this, token] {
-            tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
-            for (Start &start : m_starts) {
-                if (start.token == token && !start.windowCame && !start.screen) {
-                    show(&start);
-                }
-            }
+            moment(token);
         });
         QTimer::singleShot(Longest, this, [this, token] {
             end(token, QStringLiteral("up for too long"));
         });
+    }
+
+    // The moment of the pre-screen has come. When several programs name the icon, by now the one that is starting can
+    // be told: its process is there.
+    void moment(const QString &token, bool again = false)
+    {
+        tell(QStringLiteral("the moment has passed for %1 (%2 starts known)").arg(token).arg(m_starts.size()));
+        for (Start &start : m_starts) {
+            if (start.token != token || start.windowCame || start.screen) {
+                continue;
+            }
+            // (also when one of them was taken for the likeliest: the one never seen before may be the one starting)
+            if (!start.alike.isEmpty() && !start.recognised) {
+                int more = 0;
+                if (recognise(&start)) {
+                    // (its habits are known only now: the waits are those of started())
+                    const int took = m_places.value(QStringLiteral("Took/") + start.program, -1).toInt();
+                    int wait = (took >= 0 && took < s_chosen.delay + 350) ? qMax(s_chosen.delay, took + 250) : s_chosen.delay;
+                    if (!start.before.isEmpty()) {
+                        wait = qMax(wait, 600);
+                    }
+                    more = wait - int(start.since.elapsed());
+                } else if (!again) {
+                    more = 100; // (a slow machine: the process may not be there yet; looked for once more)
+                }
+                if (more > 0) {
+                    QTimer::singleShot(more, this, [this, token] {
+                        moment(token, true);
+                    });
+                    return;
+                }
+            }
+            show(&start);
+            return;
+        }
+    }
+
+    // Which of the programs with one icon this start is of. The process that was started has the start's token in its
+    // environment, and runs in a unit of systemd named after its desktop file (app-NAME@ID.service, app-NAME-PID.scope);
+    // without systemd its command is compared with those of the programs. Settings NG and System Monitor NG have the
+    // icons of KDE's own: with both seen here before, their pre-screen was always the plain one, 900x600, and jumped to
+    // the size of the window when that came (his find, 2026-12-24).
+    bool recognise(Start *start)
+    {
+        const QByteArray wanted = "XDG_ACTIVATION_TOKEN=" + start->token.toUtf8();
+        if (start->token.isEmpty()) {
+            return false;
+        }
+        const auto contents = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        QList<qint64> processes;
+        const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted);
+        for (const QString &entry : entries) {
+            bool number = false;
+            const qint64 pid = entry.toLongLong(&number);
+            if (number) {
+                processes.append(pid);
+            }
+        }
+        std::sort(processes.begin(), processes.end(), std::greater<>()); // (the newest first, as a rule)
+        for (const qint64 pid : std::as_const(processes)) {
+            const QString folder = QStringLiteral("/proc/%1/").arg(pid);
+            if (!contents(folder + QStringLiteral("environ")).split('\0').contains(wanted)) {
+                continue;
+            }
+            QString unit = QString::fromUtf8(contents(folder + QStringLiteral("cgroup"))).trimmed().section(QLatin1Char('/'), -1);
+            unit.replace(QLatin1String("\\x2d"), QLatin1String("-"));
+            const QString command = QString::fromUtf8(contents(folder + QStringLiteral("cmdline")).split('\0').value(0)).section(QLatin1Char('/'), -1);
+            KService::Ptr found;
+            int byCommand = 0;
+            for (const QString &entry : std::as_const(start->alike)) {
+                const KService::Ptr service = KService::serviceByDesktopName(entry);
+                if (!service) {
+                    continue;
+                }
+                if (unit.startsWith(QStringLiteral("app-%1@").arg(entry)) || unit.startsWith(QStringLiteral("app-%1-%2.").arg(entry).arg(pid))) {
+                    found = service;
+                    byCommand = 1;
+                    break;
+                }
+                if (!command.isEmpty() && KShell::splitArgs(service->exec()).value(0).section(QLatin1Char('/'), -1) == command) {
+                    found = service;
+                    ++byCommand;
+                }
+            }
+            if (!found || byCommand != 1) {
+                continue; // (a helper on the way to the program, or two programs with one command)
+            }
+            start->program = asRemembered(found->desktopEntryName());
+            start->name = found->name();
+            start->shape = shapeOf(found->desktopEntryName(), found->categories());
+            start->sure = true;
+            start->recognised = true;
+            // (the windows open before are looked at again: those of the other programs do not count)
+            const QStringList alike = std::exchange(start->alike, {});
+            start->before.clear();
+            keepBefore(start);
+            start->alike = alike;
+            tell(QStringLiteral("%1: known by its process %2, after %3 ms").arg(start->program).arg(pid).arg(start->since.elapsed()));
+            return true;
+        }
+        return false;
     }
 
     void over(const QString &token)
@@ -1269,6 +1396,15 @@ private:
             tell(QStringLiteral("%1: the pre-screen is not a window of the compositor's").arg(start->program));
             return;
         }
+        start->placed = known.isValid();
+        connect(window, &Window::interactiveMoveResizeFinished, this, [this, token = start->token] {
+            for (Start &moved : m_starts) {
+                if (moved.token == token) {
+                    moved.placed = true;
+                    moved.byHand = true;
+                }
+            }
+        });
         if (known.isValid()) {
             // (the place remembered is the whole frame's, title bar included)
             window->moveResize(small ? cardAt(RectF(known)) : RectF(known));
@@ -1423,6 +1559,38 @@ private:
 
     // ---- the program's own window
 
+    // The start was taken for one of several programs with its icon, and the window is another's: the place the
+    // pre-screen has is not this program's, unless the user put it there.
+    void notTheOneGuessed(Start *start, const Window *window)
+    {
+        if (!start->alike.isEmpty() && !start->byHand && start->program.compare(asRemembered(programOf(window)), Qt::CaseInsensitive) != 0) {
+            start->placed = false;
+            start->maximized = false;
+        }
+    }
+
+    // The pre-screen goes to the place remembered for the program whose window this is. False if there is none.
+    bool putAtOwnPlace(Start *start, Window *screen, const Window *window)
+    {
+        const QString own = asRemembered(programOf(window));
+        const QRect last = s_chosen.remember ? m_places.value(own).toRect() : QRect();
+        // (the screen the place is on, not the one the pre-screen is on; the nearest, when that is no longer there)
+        LogicalOutput *output = last.isValid() ? workspace()->outputAt(QRectF(last).center()) : nullptr;
+        const RectF area = output ? workspace()->clientArea(MaximizeArea, output) : RectF();
+        if (!area.isValid()) {
+            return false;
+        }
+        start->placed = true;
+        start->maximized = m_places.value(QStringLiteral("Maximized/") + own).toBool() || (last.width() >= area.width() - 2 && last.height() >= area.height() - 2);
+        RectF inside = start->maximized ? area : RectF(last);
+        inside.setWidth(qMin(inside.width(), area.width()));
+        inside.setHeight(qMin(inside.height(), area.height()));
+        inside.moveLeft(qBound(area.left(), inside.left(), area.right() - inside.width()));
+        inside.moveTop(qBound(area.top(), inside.top(), area.bottom() - inside.height()));
+        screen->moveResize(inside);
+        return true;
+    }
+
     // just created, nothing drawn: once it says whose it is, it is told the pre-screen's size, so that the first
     // thing it draws is already that large
     void created(Window *window)
@@ -1431,7 +1599,7 @@ private:
             return;
         }
         auto early = [this, window] {
-            Start *start = find(programOf(window));
+            Start *start = startOf(window);
             Window *screen = start ? windowOf(*start) : nullptr;
             if (!screen || window->readyForPainting() || m_early.contains(window)) {
                 return;
@@ -1446,6 +1614,17 @@ private:
             connect(window, &QObject::destroyed, this, [this, window] {
                 m_early.remove(window);
             });
+            // Whose window it is, is known now: of several programs with one icon, this one. Its own place is what counts,
+            // and with none remembered the window opens as large and where it wants to: a program that keeps its place
+            // itself (through KWin, xdg-session-management) was given the default size of the pre-screen at every start
+            // (Settings NG and System Monitor NG, whose icons are also those of KDE's own; his find, 2026-12-23)
+            if (start->kind != Chosen::Tile && !screen->isInteractiveMove() && !screen->isInteractiveResize()) {
+                notTheOneGuessed(start, window);
+                if (!start->placed && !putAtOwnPlace(start, screen, window)) {
+                    tell(QStringLiteral("%1: its window is being made, no place known: left to itself").arg(programOf(window)));
+                    return;
+                }
+            }
             // (the tile is not the size of a window: the window is told the place expected for it, if there is one)
             const RectF told = start->kind == Chosen::Tile ? start->expected : screen->frameGeometry();
             if (start->kind == Chosen::Tile && !told.isValid()) {
@@ -1520,8 +1699,8 @@ private:
         QTimer::singleShot(0, this, [this] {
             guard();
         });
-        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window)));
-        Start *start = find(programOf(window));
+        tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5, token \"%6\"").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window), window->activationToken()));
+        Start *start = startOf(window);
         if (!start) {
             return;
         }
@@ -1536,6 +1715,7 @@ private:
         }
         start->window = window;
         start->windowCame = true;
+        notTheOneGuessed(start, window);
         if (start->program.compare(programOf(window), Qt::CaseInsensitive) != 0) {
             // (the start of an icon that several programs name, and it was another of them: from here on the start is
             // that program's, so that what is learnt of this window, how long it took, whether it is opaque, is kept
@@ -1611,7 +1791,16 @@ private:
         if (dragged || (small && (screen->isInteractiveMove() || screen->isInteractiveResize()))) {
             screen->endInteractiveMoveResize();
         }
-        const RectF place = small ? start->expected : screen->frameGeometry();
+        // (its place may not have been asked for yet: the window can say whose it is before the pre-screen is there)
+        if (!small && !dragged && !unseen && !start->placed) {
+            putAtOwnPlace(start, screen, window);
+        }
+        // (no place known: the window stays where it came, and the pre-screen goes there to dissolve into it)
+        const bool own = !small && !dragged && !unseen && !start->placed && !start->maximized;
+        const RectF place = small ? start->expected : own ? RectF() : screen->frameGeometry();
+        if (own) {
+            screen->moveResize(window->frameGeometry());
+        }
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
         // a starting entry in place of the program's icon for seconds after the window was closed (2026-12-14). The
@@ -1621,7 +1810,7 @@ private:
         // would take the focus from where the user is; the program's own request, when it comes, is KWin's to judge)
         if (!start->over && (dragged || unseen || !elsewhere(*start, window)) && waylandServer() && waylandServer()->xdgActivationIntegration() && window->surface()) {
             waylandServer()->xdgActivationIntegration()->activateSurface(window->surface(), token);
-            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(find(programOf(window)) && find(programOf(window))->over));
+            tell(QStringLiteral("%1: the start had not been ended, ended here (now told over: %2)").arg(start->program).arg(startOf(window) && startOf(window)->over));
         }
         // The window is made the active one here, before the drag is handed to it: a window that is being moved
         // cannot be given the focus (tried four times in a second during a drag, 2026-12-14: none took, the one at
@@ -1666,7 +1855,7 @@ private:
             if (window->maximizeMode() != MaximizeFull) {
                 window->setMaximize(true, true);
             }
-        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && (!small || place.isValid())) {
+        } else if (window->maximizeMode() == MaximizeRestore && !window->isFullScreen() && place.isValid()) {
             window->moveResize(place);
             if (!dragged) {
                 // (and kept there for its first moments: a place it was told earlier, see created(), is still taken
