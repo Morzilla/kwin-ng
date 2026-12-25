@@ -1791,6 +1791,31 @@ private:
         take(start, window, false);
     }
 
+    // The pre-screen goes to the place and size of a window that came with its own, in a fifth of a second: at the first
+    // start of a program it jumped from 900x600 to the window's size at a stroke (2026-12-25)
+    void glide(Window *screen, const RectF &to)
+    {
+        const RectF from = screen->frameGeometry();
+        auto *animation = new QVariantAnimation(screen);
+        animation->setStartValue(0.0);
+        animation->setEndValue(1.0);
+        animation->setDuration(200);
+        animation->setEasingCurve(QEasingCurve::InOutCubic);
+        connect(animation, &QVariantAnimation::valueChanged, screen, [screen, animation, from, to](const QVariant &value) {
+            if (screen->isDeleted() || screen->isInteractiveMove() || screen->isInteractiveResize()) {
+                animation->stop(); // (gone, or the user has it in hand)
+                return;
+            }
+            const qreal t = value.toReal();
+            const auto between = [t](qreal a, qreal b) {
+                return std::round(a + (b - a) * t);
+            };
+            const qreal left = between(from.left(), to.left()), top = between(from.top(), to.top());
+            screen->moveResize(RectF(left, top, between(from.right(), to.right()) - left, between(from.bottom(), to.bottom()) - top));
+        });
+        animation->start(QAbstractAnimation::DeleteWhenStopped);
+    }
+
     // The program's window takes the pre-screen's place, as it is now (it may have been moved or resized meanwhile),
     // with no animation of its own: it does not open, it is what was there
     void take(Start *start, Window *window, bool unseen)
@@ -1824,7 +1849,7 @@ private:
         const bool own = !small && !dragged && !unseen && !start->placed && !start->maximized;
         const RectF place = small ? start->expected : own ? RectF() : screen->frameGeometry();
         if (own) {
-            screen->moveResize(window->frameGeometry());
+            glide(screen, window->frameGeometry());
         }
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
@@ -1964,7 +1989,7 @@ private:
             const QPointer<Window> grabbed(screen);
             const QPointer<Window> coming(window);
             auto once = std::make_shared<bool>(false);
-            connect(screen, &Window::interactiveMoveResizeStarted, this, [this, token, grabbed, coming, w, finish, once] {
+            connect(screen, &Window::interactiveMoveResizeStarted, this, [this, token, grabbed, coming, w, finish, once, own] {
                 if (*once || !grabbed || !coming) {
                     return;
                 }
@@ -1990,7 +2015,8 @@ private:
                 }
                 release(w);
                 if (moving && coming->maximizeMode() == MaximizeRestore && !coming->isFullScreen()) {
-                    coming->moveResize(grabbed->frameGeometry());
+                    // (its own size, when the pre-screen was only on its way to it)
+                    coming->moveResize(own ? RectF(grabbed->frameGeometry().topLeft(), coming->frameGeometry().size()) : grabbed->frameGeometry());
                     const bool taken = coming->performMousePressCommand(Options::MouseUnrestrictedMove, effects->cursorPos());
                     tell(QStringLiteral("the pre-screen was taken by the pointer during the hand-over: the drag %1").arg(taken ? QStringLiteral("goes on with the window") : QStringLiteral("could not be handed over")));
                 } else {
