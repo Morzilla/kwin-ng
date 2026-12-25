@@ -146,6 +146,7 @@ const int OpaqueWait = 300; // ms a wholly opaque window is given to turn into t
 const int Settled = 80; // ms a held window's look has to stay the same before it is shown (a program known to be opaque: not waited for)
 const int HoldLongest = 1500; // ms a program's window is held back at most, waiting for it to show something
 const int GrowTime = 260; // ms a pre-screen of the kind "grow" takes to come out of the point where the program was started
+const int GlideTime = 200; // ms the pre-screen takes to the size of a window that came with its own
 const int AfterOver = 2500; // ms a pre-screen stays after a start that was told over without a window
 
 // The debugging aids are switched on by hand, with a file or a folder made in $XDG_RUNTIME_DIR/ng-launch (they can be
@@ -298,6 +299,13 @@ public:
         return QSize(qMin(420, 36 + int(std::ceil(metrics.horizontalAdvance(m_label))) + 16), 34);
     }
 
+    // (while the pre-screen glides to another size its glass is stretched: made again at every step it took half the time)
+    void setGliding(bool gliding)
+    {
+        m_gliding = gliding;
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent *) override
     {
@@ -350,7 +358,7 @@ protected:
             paintWho(painter, sheetRect, 40, false);
             return;
         }
-        if (m_glass.isNull() || m_glassFor != size()) {
+        if (m_glass.isNull() || (m_glassFor != size() && !m_gliding)) {
             makeGlass();
         }
         if (m_glass.isNull()) {
@@ -723,6 +731,7 @@ private:
     bool m_dark = true;
     QImage m_glass;
     QSize m_glassFor;
+    bool m_gliding = false;
     QElapsedTimer m_clock;
     QTimer m_sweep;
 };
@@ -1793,14 +1802,17 @@ private:
 
     // The pre-screen goes to the place and size of a window that came with its own, in a fifth of a second: at the first
     // start of a program it jumped from 900x600 to the window's size at a stroke (2026-12-25)
-    void glide(Window *screen, const RectF &to)
+    void glide(PreScreen *sheet, Window *screen, const RectF &to)
     {
         const RectF from = screen->frameGeometry();
         auto *animation = new QVariantAnimation(screen);
         animation->setStartValue(0.0);
         animation->setEndValue(1.0);
-        animation->setDuration(200);
+        animation->setDuration(GlideTime);
         animation->setEasingCurve(QEasingCurve::InOutCubic);
+        connect(animation, &QAbstractAnimation::stateChanged, sheet, [sheet](QAbstractAnimation::State state) {
+            sheet->setGliding(state == QAbstractAnimation::Running);
+        });
         connect(animation, &QVariantAnimation::valueChanged, screen, [screen, animation, from, to](const QVariant &value) {
             if (screen->isDeleted() || screen->isInteractiveMove() || screen->isInteractiveResize()) {
                 animation->stop(); // (gone, or the user has it in hand)
@@ -1849,7 +1861,7 @@ private:
         const bool own = !small && !dragged && !unseen && !start->placed && !start->maximized;
         const RectF place = small ? start->expected : own ? RectF() : screen->frameGeometry();
         if (own) {
-            glide(screen, window->frameGeometry());
+            glide(start->screen, screen, window->frameGeometry());
         }
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
@@ -2103,6 +2115,9 @@ private:
             }
             reveal(w, s_chosen.dissolve, finish);
         });
+        if (own) {
+            m_held[w].least = GlideTime;
+        }
         if (!s_chosen.wait) {
             // (the settings say not to wait for the window to draw: it comes up as it is)
             QTimer::singleShot(0, this, [this, w] {
@@ -2160,6 +2175,12 @@ private:
     {
         auto found = m_held.find(w);
         if (found == m_held.end() || found->told || !found->onReady) {
+            return;
+        }
+        if (const int left = found->least - int(found->since.elapsed()); left > 0) {
+            QTimer::singleShot(left, this, [this, w, content] {
+                ready(w, content);
+            });
             return;
         }
         found->told = true;
@@ -2790,6 +2811,7 @@ private:
         qreal shown = 0.0; // 0: not painted; up to 1 as it comes up
         bool dirty = true; // it has drawn since it was last looked at
         bool told = false; // onReady was called
+        int least = 0; // ms it is held at least: until the pre-screen has come to its size (see glide)
         qint64 lookedAt = -1;
         int cover = 0; // the look it had when it last changed, and since when it has been that
         double share = 0;
