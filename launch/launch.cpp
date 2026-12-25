@@ -1801,8 +1801,10 @@ private:
     }
 
     // The pre-screen goes to the place and size of a window that came with its own, in a fifth of a second: at the first
-    // start of a program it jumped from 900x600 to the window's size at a stroke (2026-12-25)
-    void glide(PreScreen *sheet, Window *screen, const RectF &to)
+    // start of a program it jumped from 900x600 to the window's size at a stroke (2026-12-25). Handed back: whether it is
+    // still on its way. That is until it has drawn itself at the size, which is when KWin gives it that size: the last
+    // step may come late, with KWin busy at that moment. (Not waited for longer than GlideTime after the last step.)
+    std::function<bool()> glide(PreScreen *sheet, Window *screen, const RectF &to)
     {
         const RectF from = screen->frameGeometry();
         auto *animation = new QVariantAnimation(screen);
@@ -1826,6 +1828,29 @@ private:
             screen->moveResize(RectF(left, top, between(from.right(), to.right()) - left, between(from.bottom(), to.bottom()) - top));
         });
         animation->start(QAbstractAnimation::DeleteWhenStopped);
+        const QPointer<QVariantAnimation> running(animation);
+        const QPointer<Window> guarded(screen);
+        return [running, guarded, to, last = QElapsedTimer()]() mutable {
+            if (!guarded || guarded->isDeleted()) {
+                return false;
+            }
+            const RectF is = guarded->frameGeometry();
+            if (qAbs(is.left() - to.left()) <= 1 && qAbs(is.top() - to.top()) <= 1 && qAbs(is.right() - to.right()) <= 1 && qAbs(is.bottom() - to.bottom()) <= 1) {
+                tell(QStringLiteral("the pre-screen has come to its window's size"));
+                return false;
+            }
+            if (running && running->state() == QAbstractAnimation::Running) {
+                return true;
+            }
+            if (!last.isValid()) {
+                last.start();
+            }
+            if (last.elapsed() < GlideTime) {
+                return true;
+            }
+            tell(QStringLiteral("the pre-screen stays at %1, short of %2: not waited for any longer").arg(rectText(is), rectText(to)));
+            return false;
+        };
     }
 
     // The program's window takes the pre-screen's place, as it is now (it may have been moved or resized meanwhile),
@@ -1860,8 +1885,9 @@ private:
         // (no place known: the window stays where it came, and the pre-screen goes there to dissolve into it)
         const bool own = !small && !dragged && !unseen && !start->placed && !start->maximized;
         const RectF place = small ? start->expected : own ? RectF() : screen->frameGeometry();
+        std::function<bool()> gliding;
         if (own) {
-            glide(start->screen, screen, window->frameGeometry());
+            gliding = glide(start->screen, screen, window->frameGeometry());
         }
         // The start is ended here when the program's own request did not end it. That request is refused while the
         // user is moving a window, the pre-screen in this case: the start then stayed open, and the task manager kept
@@ -2115,9 +2141,7 @@ private:
             }
             reveal(w, s_chosen.dissolve, finish);
         });
-        if (own) {
-            m_held[w].least = GlideTime;
-        }
+        m_held[w].gliding = gliding;
         if (!s_chosen.wait) {
             // (the settings say not to wait for the window to draw: it comes up as it is)
             QTimer::singleShot(0, this, [this, w] {
@@ -2177,10 +2201,19 @@ private:
         if (found == m_held.end() || found->told || !found->onReady) {
             return;
         }
-        if (const int left = found->least - int(found->since.elapsed()); left > 0) {
-            QTimer::singleShot(left, this, [this, w, content] {
-                ready(w, content);
-            });
+        if (found->gliding && found->gliding()) {
+            // (asked again shortly, by one timer however often this is called meanwhile. Counted from the window's
+            // coming, 200 ms, before: the picture of the hand-over could be taken with the pre-screen still short of
+            // its size, and what was round it showed sharp through the window while the picture faded, 2026-12-25)
+            if (!found->asked) {
+                found->asked = true;
+                QTimer::singleShot(8, this, [this, w, content] {
+                    if (auto again = m_held.find(w); again != m_held.end()) {
+                        again->asked = false;
+                        ready(w, content);
+                    }
+                });
+            }
             return;
         }
         found->told = true;
@@ -2811,7 +2844,8 @@ private:
         qreal shown = 0.0; // 0: not painted; up to 1 as it comes up
         bool dirty = true; // it has drawn since it was last looked at
         bool told = false; // onReady was called
-        int least = 0; // ms it is held at least: until the pre-screen has come to its size (see glide)
+        std::function<bool()> gliding; // whether the pre-screen is still on its way to the window's size: held until then (see glide)
+        bool asked = false; // a timer is on to ask that again
         qint64 lookedAt = -1;
         int cover = 0; // the look it had when it last changed, and since when it has been that
         double share = 0;
