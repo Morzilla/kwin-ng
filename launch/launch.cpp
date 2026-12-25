@@ -186,11 +186,14 @@ QString rectText(const RectF &r)
 }
 
 // what a program's window is made of, roughly: the shapes its pre-screen shows
-enum class Shape { SidebarRows, SidebarForm, Browser, Cards, Editor, Generic };
+enum class Shape { SidebarRows, SidebarIcons, SidebarForm, Browser, Cards, Editor, Generic };
 
 Shape shapeOf(const QString &program, const QStringList &categories)
 {
     const QString id = program.toLower();
+    if (id == QLatin1String("org.kde.dolphin")) {
+        return Shape::SidebarIcons; // (KDE's own opens with its folders as icons)
+    }
     if (id.contains(QLatin1String("dolphin")) || categories.contains(QLatin1String("FileManager"))) {
         return Shape::SidebarRows;
     }
@@ -425,6 +428,28 @@ protected:
             pill(QRectF(x, body.top(), w * 0.6, 32));
             for (qreal y = body.top() + 32 + gap; y + 34 <= body.bottom(); y += 34 + 6) {
                 pill(QRectF(x, y, w, 34));
+            }
+            break;
+        }
+        case Shape::SidebarIcons: {
+            // (the toolbar over the whole width, under it the places and the icons with their names)
+            for (int i = 0; i < 3; ++i) {
+                pill(QRectF(body.left() + 4 + i * 34, body.top() + 3, 26, 26));
+            }
+            const qreal side = qBound(132.0, body.width() * 0.15, 160.0);
+            const qreal x = body.left() + side + gap, w = body.right() - x;
+            pill(QRectF(x, body.top(), w - 90, 32));
+            const qreal y = body.top() + 32 + gap;
+            blocks.append({QRectF(body.left(), y, side, body.bottom() - y), 10});
+            const int columns = qMax(1, int(w / 140));
+            const qreal cell = w / columns;
+            for (int i = 0; i < 4 * columns; ++i) {
+                const QPointF middle(x + (i % columns + 0.5) * cell, y + 36 + (i / columns) * 101);
+                if (middle.y() + 50 > body.bottom()) {
+                    break;
+                }
+                blocks.append({QRectF(middle.x() - 26, middle.y() - 24, 52, 48), 10});
+                blocks.append({QRectF(middle.x() - 32, middle.y() + 36, 64, 10), 5});
             }
             break;
         }
