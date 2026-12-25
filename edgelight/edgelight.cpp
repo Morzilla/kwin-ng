@@ -820,18 +820,38 @@ private:
         if (strength <= 0.01) {
             return RectF();
         }
-        // the points of the lit part, tail to head
-        const int count = glow ? 120 : 90;
-        QList<QPointF> points;
-        points.reserve(count + 1);
-        for (int i = 0; i <= count; ++i) {
-            qreal at = head - tail + tail * i / count;
+        // the points of the lit part, tail to head, each with the way straight out of the window there; where that way
+        // turns, at the corners, closer to each other
+        struct Point {
+            QPointF at;
+            QPointF out;
+            qreal f; // (0 at the tail's end, 1 at the head)
+        };
+        const qreal corner = std::max(radius, 1.0);
+        const QRectF inner = outline.adjusted(corner, corner, -corner, -corner);
+        const auto pointAt = [&](qreal f) {
+            qreal at = head - tail + tail * f;
             at -= std::floor(at);
-            points.append(m_path.pointAtPercent(at));
+            const QPointF p = m_path.pointAtPercent(at);
+            const QPointF out = p - QPointF(std::clamp(p.x(), inner.left(), inner.right()), std::clamp(p.y(), inner.top(), inner.bottom()));
+            return Point{p, out / std::max(0.01, std::hypot(out.x(), out.y())), f};
+        };
+        const int count = glow ? 120 : 90;
+        const int closer = std::clamp(int(std::ceil(m_path.length() * tail / count / 2.0)), 2, 16);
+        QList<Point> points{pointAt(0)};
+        points.reserve(count + 8 * closer);
+        for (int i = 1; i <= count; ++i) {
+            const Point next = pointAt(i / qreal(count));
+            if (QPointF::dotProduct(points.last().out, next.out) < 0.9999) {
+                for (int k = 1; k < closer; ++k) {
+                    points.append(pointAt((i - 1 + k / qreal(closer)) / count));
+                }
+            }
+            points.append(next);
         }
         QRectF box;
-        for (const QPointF &p : std::as_const(points)) {
-            box = box.isNull() ? QRectF(p, QSizeF(1, 1)) : box.united(QRectF(p, QSizeF(1, 1)));
+        for (const Point &p : std::as_const(points)) {
+            box = box.isNull() ? QRectF(p.at, QSizeF(1, 1)) : box.united(QRectF(p.at, QSizeF(1, 1)));
         }
         const qreal margin = glow ? std::max(12.0, 18.0 * m_reach / 14.0) : 12;
         box.adjust(-margin, -margin, margin, margin);
@@ -850,6 +870,8 @@ private:
         // meet their edges' part-covered pixels make one whole pixel. With round ends laid one over the other they
         // doubled the light where they met: a line of beads, "seghettato", not a gradient (2026-12-18); with "lighten"
         // the beads were still there. Then the layers over each other.
+        // (Two pieces that meet share the edge they meet at, straight out of the window. As lines, each with ends of its
+        // own direction, they opened like a fan round the corners, dark spokes between them.)
         struct Layer {
             qreal width;
             qreal white; // (towards white; at the head of the first lap more)
@@ -871,13 +893,18 @@ private:
                 painter.setCompositionMode(QPainter::CompositionMode_Plus);
                 painter.scale(device.width() / box.width(), device.height() / box.height());
                 painter.translate(-box.topLeft());
+                painter.setPen(Qt::NoPen);
+                const qreal half = layer.width / 2.0;
+                const qreal in = maximized ? half : std::min(half, radius); // (past the corner's middle they would cross)
                 for (int i = 1; i < points.size(); ++i) {
-                    const qreal f = i / qreal(count); // (0 at the tail's end, 1 at the head)
+                    const Point &from = points[i - 1];
+                    const Point &to = points[i];
+                    const qreal f = to.f;
                     // the glow swells to its middle and dies away at both ends; the first lap grows to its head
                     const qreal a = glow ? strength * std::sin(f * M_PI) : strength * f * f;
                     const qreal white = glow || layer.width > 2.0 ? layer.white : layer.white + 0.6 * f * f;
-                    painter.setPen(QPen(colourAt(lit, points[i], outline.width(), white, layer.alpha * a), layer.width, Qt::SolidLine, Qt::FlatCap));
-                    painter.drawLine(points[i - 1], points[i]);
+                    painter.setBrush(colourAt(lit, to.at, outline.width(), white, layer.alpha * a));
+                    painter.drawConvexPolygon(QPolygonF{from.at + from.out * half, to.at + to.out * half, to.at - to.out * in, from.at - from.out * in});
                 }
             }
             QPainter over(&picture);
@@ -889,12 +916,12 @@ private:
             painter.setRenderHint(QPainter::Antialiasing, true);
             painter.scale(device.width() / box.width(), device.height() / box.height());
             painter.translate(-box.topLeft());
-            QRadialGradient bloom(points.last(), 7.0);
-            bloom.setColorAt(0, colourAt(lit, points.last(), outline.width(), 0.6, 0.60 * strength));
-            bloom.setColorAt(1, colourAt(lit, points.last(), outline.width(), 0.6, 0));
+            QRadialGradient bloom(points.last().at, 7.0);
+            bloom.setColorAt(0, colourAt(lit, points.last().at, outline.width(), 0.6, 0.60 * strength));
+            bloom.setColorAt(1, colourAt(lit, points.last().at, outline.width(), 0.6, 0));
             painter.setPen(Qt::NoPen);
             painter.setBrush(bloom);
-            painter.drawEllipse(points.last(), 7.0, 7.0);
+            painter.drawEllipse(points.last().at, 7.0, 7.0);
         }
         // (for tests: NG_EDGELIGHT_DUMP=folder keeps a picture of the first lap half-way round, and one of the glow)
         if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
