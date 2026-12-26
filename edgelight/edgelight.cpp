@@ -193,9 +193,10 @@ public:
         }
         // (the glow alone is still once it has come up: nothing to paint again until something else asks)
         if (!m_tick.isActive() && (m_animated || m_pulse || now < Lap + Rise + 100 || found->fadeStart >= 0)) {
-            // (the first lap and a light fading out at every refresh; the slow glow a little less often: it hardly moves
-            // in between)
-            m_tick.start(now < Lap || found->fadeStart >= 0 ? 0 : (m_animated ? 33 : 50));
+            // (the first lap and a light fading out at every refresh; the moving light a little less often. The pulse
+            // alone ten times a second: it changes by a fifth in two seconds, about one level of colour at each step)
+            const bool pulseAlone = !m_animated && now >= Lap + Rise + 100;
+            m_tick.start(now < Lap || found->fadeStart >= 0 ? 0 : (m_animated ? 33 : pulseAlone ? 100 : 50));
         }
         return painted;
     }
@@ -449,7 +450,9 @@ private:
                 }
                 continue;
             }
-            if (now < Lap + Rise + 100 || it->box.isEmpty()) {
+            // (box is the moving light's place: without that light there is none, and asking for the whole window then had
+            // its glass blurred again at every step of the pulse, for as long as it was in front)
+            if (now < Lap + Rise + 100 || (m_animated && it->box.isEmpty())) {
                 const qreal m = m_reach + 24;
                 effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
             } else {
