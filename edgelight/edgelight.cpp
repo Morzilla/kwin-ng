@@ -25,7 +25,10 @@
 #include <opengl/gltexture.h>
 #include <opengl/glshader.h>
 #include <opengl/glshadermanager.h>
+#include <wayland/surface.h>
 #include <window.h>
+
+#include <KDecoration3/Decoration>
 
 #include <KConfigGroup>
 #include <KSharedConfig>
@@ -185,7 +188,7 @@ public:
         if (!(mask & PAINT_WINDOW_TRANSFORMED)) {
             if (now >= Lap) {
                 const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
-                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * breath(now) * data.opacity() * fade);
+                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * data.opacity() * fade, breath(now));
             }
             if (m_animated) {
                 found->box = light(viewport, deviceRegion, w, now, data.opacity() * fade);
@@ -462,6 +465,11 @@ private:
                 if (m_pulse) {
                     // (the glow breathes: its band round the window, not the window's inside)
                     const RectF f = w->frameGeometry();
+                    if (outside()) {
+                        const qreal m = m_reach + 4;
+                        effects->addRepaint(Region(f.adjusted(-m, -m, m, m).roundedOut()) - still(w));
+                        continue;
+                    }
                     const qreal m = m_reach + 4, in = std::max(8.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(f) + 2);
                     effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + top));
                     effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
@@ -477,6 +485,34 @@ private:
     }
 
     // the glass shape: how far its light comes into the window, and how far the light from the top edge comes down
+    // the pulse is of the light outside the window only (the glass shape has next to none there)
+    bool outside() const
+    {
+        return m_shape != Glass;
+    }
+    // Where the pulse holds still: the window itself and the glass of the others, with a pixel round them. One pixel of
+    // a glass painted again and KWin blurs all of it again: the pulse of a large window kept the graphics card 12%
+    // busy for as long as it was in front, against 0.15% (2026-12-26, "non si può cercare di ottimizzare l'effetto
+    // senza che occupi così tanta GPU?").
+    Region still(EffectWindow *front) const
+    {
+        Region region(front->frameGeometry().roundedOut().adjusted(-1, -1, 1, 1));
+        const QList<EffectWindow *> all = effects->stackingOrder();
+        for (EffectWindow *w : all) {
+            if (w == front || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || w->isDesktop() || !w->window()) {
+                continue;
+            }
+            const Rect frame = w->frameGeometry().roundedOut().adjusted(-1, -1, 1, 1);
+            const SurfaceInterface *surface = w->window()->surface();
+            // (an X11 program's own glass is not known here: the pulse goes on over it, at its cost)
+            if (surface && !surface->blurRegion().isEmpty()) {
+                region |= Region(frame);
+            } else if (w->decoration() && !w->decoration()->blurRegion().isEmpty()) {
+                region |= Region(frame) - Region(w->clientGeometry().roundedIn().adjusted(1, 1, -1, -1));
+            }
+        }
+        return region;
+    }
     qreal glassIn() const
     {
         return m_shape == Halo ? 0.0 : 5.0 + 0.5 * m_reach;
@@ -579,7 +615,7 @@ private:
     // glow ed in effetti era brutto... prova a farlo fisso glow, con il filo di luce più spesso che scorre intorno".
     // The fixed outline was the widget style's line, Aurora's glass thickness; this one is the compositor's, so it
     // can reach out of the window.) Drawn once into a picture for the window's size and kept.
-    void halo(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal strength)
+    void halo(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal strength, qreal breath)
     {
         const RectF frame = w->frameGeometry();
         if (strength <= 0.01 || frame.width() < 40 || frame.height() < 40) {
@@ -712,10 +748,39 @@ private:
             return;
         }
         ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
-        const float a = float(std::clamp(strength, 0.0, 1.0));
-        binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
         // (only inside the part of the screen being painted: see clipped())
-        clipped(run.halo.get(), device, deviceRegion, viewport, binder);
+        const auto draw = [&](const Region &where, qreal level) {
+            if (where.isEmpty()) {
+                return;
+            }
+            const float a = float(std::clamp(level, 0.0, 1.0));
+            binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
+            clipped(run.halo.get(), device, where, viewport, binder);
+        };
+        if (!outside()) {
+            draw(deviceRegion, strength * breath);
+            return;
+        }
+        // The pulse is of the light outside the window alone: the line on its edge and its corners hold still, and the
+        // pulse comes in over a few pixels. One pixel of the window painted again, and all its glass is blurred again.
+        // (nor over another window's glass; and what is asked for in ask() holds all that changes here)
+        Region held;
+        const Region holds = still(w);
+        for (const Rect &r : holds.rects()) {
+            const Rect one = viewport.mapToDeviceCoordinatesAligned(RectF(r)).adjusted(-1, -1, 1, 1);
+            if (one.intersects(device)) {
+                held |= Region(one);
+            }
+        }
+        draw(deviceRegion & held, strength);
+        const Rect edge = viewport.mapToDeviceCoordinatesAligned(frame.adjusted(-1, -1, 1, 1)).adjusted(-1, -1, 1, 1);
+        Region left = deviceRegion - held;
+        for (int step = 1; step <= 3; ++step) {
+            const Rect ring = edge.adjusted(-step, -step, step, step);
+            draw(left & ring, strength * (1.0 - (1.0 - breath) * step / 4.0));
+            left = left - Region(ring);
+        }
+        draw(left, strength * breath);
     }
 
     void run(EffectWindow *w)
