@@ -25,10 +25,10 @@
 #include <opengl/gltexture.h>
 #include <opengl/glshader.h>
 #include <opengl/glshadermanager.h>
-#include <wayland/surface.h>
+#include <scene/backgroundeffectitem.h>
+#include <scene/surfaceitem.h>
+#include <scene/windowitem.h>
 #include <window.h>
-
-#include <KDecoration3/Decoration>
 
 #include <KConfigGroup>
 #include <KSharedConfig>
@@ -61,9 +61,8 @@ public:
     EdgeLightEffect()
     {
         readLook();
-        connect(effects, &EffectsHandler::windowAdded, this, [this](EffectWindow *w) {
-            m_new.insert(w); // (its first lap comes when it is first the window in front)
-            // (maximised or made full screen: its glow goes; back to its own size while in front: it comes again)
+        // (maximised or made full screen: its glow goes; back to its own size while in front: it comes again)
+        const auto watch = [this](EffectWindow *w) {
             const auto changed = [this, w] {
                 if (effects->activeWindow() != w) {
                     return;
@@ -76,6 +75,10 @@ public:
             };
             connect(w, &EffectWindow::windowMaximizedStateChanged, this, changed);
             connect(w, &EffectWindow::windowFullScreenChanged, this, changed);
+        };
+        connect(effects, &EffectsHandler::windowAdded, this, [this, watch](EffectWindow *w) {
+            m_new.insert(w); // (its first lap comes when it is first the window in front)
+            watch(w);
             if (effects->activeWindow() == w) {
                 run(w);
             }
@@ -84,12 +87,23 @@ public:
             run(w);
         });
         connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
-            m_runs.remove(w);
+            if (m_runs.contains(w)) {
+                effects->makeOpenGLContextCurrent(); // (its pictures go with it)
+                m_runs.remove(w);
+            }
             m_new.remove(w);
         });
         m_clock.start();
         m_tick.setSingleShot(true);
         connect(&m_tick, &QTimer::timeout, this, &EdgeLightEffect::ask);
+        // (switched on with windows open already: they are watched too, and the one in front has its glow at once)
+        const QList<EffectWindow *> open = effects->stackingOrder();
+        for (EffectWindow *w : open) {
+            watch(w);
+        }
+        if (EffectWindow *front = effects->activeWindow()) {
+            run(front);
+        }
     }
 
     static bool supported()
@@ -104,12 +118,13 @@ public:
 
     void reconfigure(ReconfigureFlags) override
     {
-        readLook();
-        // (switched off, or the animation off: what was drawn goes; the window in front gets the new kind of light)
+        // (switched off, or the animation off: what was drawn goes; the window in front gets the new kind of light.
+        // Before the new settings are read: what is cleared is the place the old light had)
         const QList<EffectWindow *> running = m_runs.keys();
         for (EffectWindow *w : running) {
             stop(w);
         }
+        readLook();
         if (EffectWindow *front = effects->activeWindow()) {
             run(front);
         }
@@ -127,6 +142,11 @@ public:
                 if (w->isDeleted() || w->isMinimized() || it->fadeStart >= 0) {
                     continue; // (nor for a window whose light is fading out: it no longer has the focus)
                 }
+                // (only from its own screen, the one its middle is on or nearest to: the turn was taken by whichever screen was painted, and with
+                // something moving on the other one the window's colours were hardly ever read)
+                if (w->screen() != screen) {
+                    continue;
+                }
                 // (while the window is moved or resized: what shows through its glass changes as it goes, "si può far
                 // ricalcolare in tempo reale allo spostamento della finestra?". Not while it is on the move: a reading
                 // stops the graphics card to read the screen back and the glow is drawn again, and every 150 ms on a
@@ -140,8 +160,10 @@ public:
                     it->movedAt = t;
                     it->dirty = true;
                     // (a frame a moment later: held still, nothing else asks for one)
-                    QTimer::singleShot(StillFor + 20, this, [place] {
-                        effects->addRepaint(place);
+                    QTimer::singleShot(StillFor + 20, this, [moved = QPointer<EffectWindow>(w)] {
+                        if (moved && moved->windowItem()) {
+                            moved->windowItem()->windowContainer()->scheduleFrame(); // (nothing to paint in it)
+                        }
                     });
                     continue;
                 }
@@ -149,10 +171,11 @@ public:
                     if (!it->dirty || t - it->movedAt < StillFor) {
                         continue;
                     }
-                } else if (!it->dirty && it->sampledAt >= 0 && t - it->sampledAt < 2500) {
-                    continue;
+                } else if (!it->dirty && it->sampledAt >= 0 && (!it->touched || t - it->sampledAt < 2500)) {
+                    continue; // (nor when nothing of the window has been painted since: its colours are what they were)
                 }
                 it->dirty = false;
+                it->touched = false;
                 it->placeSeen = place;
                 it->sampledAt = t;
                 sample(renderTarget, viewport, w, *it, !moving);
@@ -168,14 +191,21 @@ public:
         if (found == m_runs.end()) {
             return painted;
         }
-        const qint64 now = found->since.elapsed() + found->skip;
-        const qreal fade = fadeLevel(*found);
+        // (The moment to be drawn is the one ask() last asked the screen for, not the present one: a frame that comes in
+        // between, for a video or the pointer on a button, paints a part of the light only, and that part has to match
+        // the rest, which stays as it was.)
+        if (found->at < 0) {
+            found->at = found->since.elapsed() + found->skip;
+        }
+        if (m_animated && found->litFrame != w->frameGeometry()) {
+            // (before it was asked for, or with the window moved since: ask() has to know of this place too)
+            found->lit |= litPlace(w, *found);
+            found->litFrame = w->frameGeometry();
+        }
+        const qint64 now = found->at;
+        const qreal fade = found->fade;
         if (w->isDeleted() || w->isMinimized() || w->isFullScreen() || (now >= Lap && filling(w)) || fade <= 0.0) {
-            if (fade <= 0.0 && !w->isDeleted()) {
-                const qreal m = m_reach + 4;
-                effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
-            }
-            const RectF last = found->box;
+            const Region last = found->lit;
             m_runs.erase(found);
             QTimer::singleShot(0, this, [last] {
                 if (!last.isEmpty()) {
@@ -184,14 +214,18 @@ public:
             });
             return painted;
         }
+        if (m_windowColours && !found->touched) {
+            const RectF inside = unlit(w->frameGeometry());
+            found->touched = inside.isEmpty() || deviceRegion.intersects(viewport.mapToDeviceCoordinatesAligned(inside));
+        }
         // (not over a window that another effect is moving or scaling: the light would run where it is not)
         if (!(mask & PAINT_WINDOW_TRANSFORMED)) {
             if (now >= Lap) {
                 const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
-                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * data.opacity() * fade, breath(now));
+                halo(viewport, deviceRegion, w, *found, rise * rise * (3.0 - 2.0 * rise) * data.opacity() * fade);
             }
             if (m_animated) {
-                found->box = light(viewport, deviceRegion, w, now, data.opacity() * fade);
+                light(viewport, deviceRegion, w, *found, data.opacity() * fade);
             }
         }
         // (the glow alone is still once it has come up: nothing to paint again until something else asks)
@@ -211,16 +245,73 @@ private:
     static constexpr int StillFor = 250; // ms a window being moved is held still before its colours are read again
     static constexpr int Fade = 700; // ms for the light of a window that lost the focus to fade out
 
+    // A light's picture in pieces, along the window's edges only: a picture of the whole window was drawn, sent to the
+    // graphics card and kept there, nearly all of it empty.
+    struct Piece {
+        Rect place; // (in the whole picture)
+        std::shared_ptr<GLTexture> picture;
+    };
+    struct Glow {
+        QSize size;
+        QColor left;
+        QColor right;
+        qint64 field = 0; // (the colour field the glow was made with: see sample())
+        qreal reach = 0;
+        qreal gain = 1.0;
+        int shape = -1;
+        QList<Piece> pieces;
+        bool operator==(const Glow &other) const
+        {
+            return size == other.size && sameLook(other);
+        }
+        bool sameLook(const Glow &other) const
+        {
+            return left == other.left && right == other.right && field == other.field && reach == other.reach && gain == other.gain && shape == other.shape;
+        }
+    };
+    struct Lit {
+        qint64 at = -1;
+        Rect device;
+        qreal scale = 0;
+        qreal opacity = 0;
+        QList<Piece> pieces;
+    };
+    // the points of the lit part, tail to head, each with the way straight out of the window there
+    struct Point {
+        QPointF at;
+        QPointF out;
+        qreal f; // (0 at the tail's end, 1 at the head)
+    };
+    struct Course {
+        QList<Point> points;
+        QRectF outline;
+        QRectF box; // (in the window's own coordinates; none: nothing is lit)
+        qreal strength = 0;
+        bool glow = false;
+        bool maximized = false;
+        qreal radius = 0;
+    };
     struct Run {
         QElapsedTimer since;
         qint64 skip = 0; // (Lap: no first lap, the glow from the start: a window that was open already)
-        RectF box; // where the light was last painted, in the screen's coordinates
-        std::shared_ptr<GLTexture> halo; // the still glow round the window, made once for its size and colours
-        QSize haloSize;
-        QColor haloLeft;
-        qint64 haloField = 0; // (the colour field the glow was made with: see sample())
-        qreal haloReach = 0;
-        int haloShape = -1;
+        // what is being drawn, set in ask() with the part of the screen asked for: see paintWindow()
+        qint64 at = -1; // the moment (-1: not asked yet)
+        qreal fade = 1.0; // how much of the light is left
+        qreal level = 1.0; // the breath
+        Region still; // where the breath holds still: the glass of the other windows
+        Region lit; // where the moving light is
+        RectF litFrame; // (and the window's place it goes with)
+        QList<Glow> halos; // the still glow round the window, made once for its size and colours on each screen
+        Lit light; // the moving light's own picture, kept for the frames that come before it moves on
+        // the outline the light runs on, kept while the window keeps its size
+        QPainterPath path;
+        QSizeF pathSize;
+        qreal pathRadius = -1;
+        qreal start = 0; // where the laps start: the middle of the top
+        // where the light is, worked out once for each step (a quarter of its work: it is asked for, then drawn)
+        Course course;
+        qint64 courseAt = -1;
+        RectF courseFrame;
         // the window's own colours, when the glow takes them ("Colours: window"): a small picture of the colours along
         // its edges, spread outwards past them, made livelier; window pixels x sx (and y sy), past a band of pad
         QImage field;
@@ -230,7 +321,7 @@ private:
         RectF placeSeen; // (where the window was at the last reading or the last move seen)
         qint64 movedAt = -1;
         bool dirty = false; // (moved since its colours were read)
-        qreal haloGain = 1.0;
+        bool touched = true; // (painted since its colours were read)
         qint64 fadeStart = -1; // (m_clock's time the window lost the focus: its light fades out, see fadeLevel())
     };
     // (how far the still glow reaches out of the window, in px, is a member now: m_reach, from the settings)
@@ -250,12 +341,20 @@ private:
         m_gain = std::clamp(common.readEntry("AuroraEdgeLightStrength", 100), 25, 200) / 100.0;
         // ("puoi anche mettere una opzione per il blur/sfumatura del bagliore?": 0 to 100 %, how far the glow spreads and
         // how slowly it fades, from about 4 px to about 24 px; 50 % is the 14 px it had)
+        const qreal before = m_reach;
+        const Shape shapeBefore = m_shape;
         m_reach = 4.0 + 20.0 * std::clamp(common.readEntry("AuroraEdgeLightSoftness", 50), 0, 100) / 100.0;
         // the light's shape ("prova A+B, come effetto aggiuntivo", 2026-12-19, mock-up G): "halo" round the window, as it
         // was; "glass", inside the glass: a line on the edge, a light coming a little way in, and light coming down into
         // the title bar from its top edge; "both"
         const QString shape = common.readEntry("AuroraEdgeLightShape", QStringLiteral("halo"));
         m_shape = shape == QLatin1String("glass") ? Glass : shape == QLatin1String("both") ? Both : Halo;
+        if (m_reach < before || m_shape != shapeBefore) {
+            // (what the wider or the other glow painted goes: from here on only the new one's place is asked for)
+            for (auto it = m_runs.keyBegin(); it != m_runs.keyEnd(); ++it) {
+                effects->addRepaint((*it)->frameGeometry().adjusted(-before - 4, -before - 4, before + 4, before + 4));
+            }
+        }
         // the colours of the outline it runs on (Breeze NG, ng/auroralights.h, auroraEdgeColours): the accent on the
         // left, the second colour on the right
         KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
@@ -314,7 +413,7 @@ private:
     void sample(const RenderTarget &screenTarget, const RenderViewport &screenViewport, EffectWindow *w, Run &run, bool mayDraw)
     {
         const RectF frame = w->frameGeometry();
-        if (frame.width() < 40 || frame.height() < 40 || !screenViewport.renderRect().contains(frame.center())) {
+        if (frame.width() < 40 || frame.height() < 40) {
             return;
         }
         // (160 px on its long side: "puoi campionare il bagliore più precisamente?" At 48, smoothed down to 12 by 8,
@@ -413,8 +512,7 @@ private:
         run.sx = smooth.width() / frame.width();
         run.sy = smooth.height() / frame.height();
         run.pad = pad;
-        const qreal m = m_reach + 4;
-        effects->addRepaint(frame.adjusted(-m, -m, m, m));
+        askFor(w, band(frame));
     }
 
     // the next frame: the parts of the screen where the lights are
@@ -433,82 +531,115 @@ private:
         // drawn only inside the part of the screen KWin paints (see light()), and what is left out keeps, in each of
         // the buffers KWin goes round, whatever that buffer last held. With only the light's last place asked for,
         // its new end was cut off and its old one stayed in some buffers and not in others: it flashed on and off
-        // (2026-12-18). So: the whole window with its glow while everything changes (the first lap, the glow coming
-        // up), then the light's place widened by more than it moves between two frames.
-        bool fading = false;
-        for (auto it = m_runs.constBegin(); it != m_runs.constEnd(); ++it) {
+        // (2026-12-18). So: the band along the window's edges while the glow comes up or goes, and for the moving
+        // light the place it had and the one it will have. Never the whole window.
+        bool again = false;
+        for (auto it = m_runs.begin(); it != m_runs.end(); ++it) {
             EffectWindow *w = it.key();
+            const RectF frame = w->frameGeometry();
             const qint64 now = it->since.elapsed() + it->skip;
-            if (it->fadeStart >= 0) {
-                // (fading out: its glow's band round the window, and the moving light where it was)
-                fading = true;
-                const RectF f = w->frameGeometry();
-                const qreal m = m_reach + 4, in = std::max(8.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(f) + 2);
-                effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + top));
-                effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
-                effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
-                effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
-                if (!it->box.isEmpty()) {
-                    effects->addRepaint(it->box.adjusted(-32 - m_reach, -32 - m_reach, 32 + m_reach, 32 + m_reach));
-                }
-                continue;
+            const bool fading = it->fadeStart >= 0;
+            // (by what was painted last: a late step must not go past the last one of the coming up, or what the pulse
+            // holds still would stay a little below its full light)
+            const bool rising = !fading && it->at < Lap + Rise;
+            it->at = now;
+            it->fade = fadeLevel(*it);
+            Region where;
+            if (fading || (rising && now >= Lap)) {
+                where = band(frame);
             }
-            // (box is the moving light's place: without that light there is none, and asking for the whole window then had
-            // its glass blurred again at every step of the pulse, for as long as it was in front)
-            if (now < Lap + Rise + 100 || (m_animated && it->box.isEmpty())) {
-                const qreal m = m_reach + 24;
-                effects->addRepaint(w->frameGeometry().adjusted(-m, -m, m, m));
-            } else {
-                if (m_animated) {
-                    effects->addRepaint(it->box.adjusted(-32 - m_reach, -32 - m_reach, 32 + m_reach, 32 + m_reach));
-                }
-                if (m_pulse) {
-                    // (the glow breathes: its band round the window, not the window's inside)
-                    const RectF f = w->frameGeometry();
-                    if (outside()) {
-                        const qreal m = m_reach + 4;
-                        effects->addRepaint(Region(f.adjusted(-m, -m, m, m).roundedOut()) - still(w));
-                        continue;
-                    }
-                    const qreal m = m_reach + 4, in = std::max(8.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(f) + 2);
-                    effects->addRepaint(RectF(f.x() - m, f.y() - m, f.width() + 2 * m, m + top));
-                    effects->addRepaint(RectF(f.x() - m, f.bottom() - in, f.width() + 2 * m, m + in));
-                    effects->addRepaint(RectF(f.x() - m, f.y() - m, m + in, f.height() + 2 * m));
-                    effects->addRepaint(RectF(f.right() - in, f.y() - m, m + in, f.height() + 2 * m));
-                }
+            if (m_pulse && now >= Lap + Rise) {
+                // (the glow breathes: its band round the window, not the window's inside)
+                const Region before = it->still;
+                it->level = breath(now);
+                it->still = outside() ? still(w) : Region();
+                // (where a window's glass has come or gone since: a pixel or two round it is not painted with it, and
+                // kept the light it had)
+                where |= outside() ? (Region(band(frame).boundingRect()) - edges(frame) - it->still) | (band(frame) & (before ^ it->still)) : band(frame);
             }
+            if (m_animated) {
+                const Region next = litPlace(w, *it);
+                where |= it->lit | next;
+                it->lit = next;
+                it->litFrame = frame;
+            }
+            askFor(w, where);
+            // (a window wholly covered is not painted and would not ask again itself: its fade still has to end; and
+            // nothing is lit in the first moment of the lap)
+            again = again || fading || (rising && where.isEmpty());
         }
-        // (a window wholly covered is not painted and would not ask again itself: its fade still has to end)
-        if (fading && !m_tick.isActive()) {
+        if (again && !m_tick.isActive()) {
             m_tick.start(16);
         }
     }
 
-    // the glass shape: how far its light comes into the window, and how far the light from the top edge comes down
+    // Painted again from the window up. Asked of the whole screen, as effects->addRepaint() does, KWin blurs all the
+    // glass there is under that place again, the window's own first; what is on the window (a letter typed in it) does
+    // not change what is behind its glass, and neither does the light.
+    static void askFor(EffectWindow *w, const Region &region)
+    {
+        for (const Rect &r : region.rects()) {
+            w->addLayerRepaint(RectF(r));
+        }
+    }
+
+    // the part of the window no light comes to
+    RectF unlit(const RectF &frame) const
+    {
+        const qreal in = std::max(16.0, 3.0 * glassIn() + 2), top = std::max(in, topLight(frame) + 2);
+        return frame.width() > 2 * in && frame.height() > top + in ? frame.adjusted(in, top, -in, -in) : RectF();
+    }
+    // where the lights are: along the window's edges, inside and outside
+    Region band(const RectF &frame) const
+    {
+        const qreal m = m_reach + 4;
+        const Region whole(frame.adjusted(-m, -m, m, m).roundedOut());
+        const RectF inside = unlit(frame);
+        return inside.isEmpty() ? whole : whole - Region(inside.roundedIn());
+    }
+
     // the pulse is of the light outside the window only (the glass shape has next to none there)
     bool outside() const
     {
         return m_shape != Glass;
     }
-    // Where the pulse holds still: the window itself and the glass of the others, with a pixel round them. One pixel of
+    // the window with a pixel round it
+    static Rect edges(const RectF &frame)
+    {
+        return frame.roundedOut().adjusted(-1, -1, 1, 1);
+    }
+    // Where the pulse holds still: over the window itself and the glass of the others, with a pixel round them. One pixel of
     // a glass painted again and KWin blurs all of it again: the pulse of a large window kept the graphics card 12%
     // busy for as long as it was in front, against 0.15% (2026-12-26, "non si può cercare di ottimizzare l'effetto
     // senza che occupi così tanta GPU?").
+    // (Which windows have glass is asked of what KWin's blur leaves in the scene, the very thing that has it blur again:
+    // an X11 program's glass and the pre-screens' are known too, and with a title bar of glass it is the whole window.)
     Region still(EffectWindow *front) const
     {
-        Region region(front->frameGeometry().roundedOut().adjusted(-1, -1, 1, 1));
+        Region region;
+        Region hidden; // (under an opaque window behind the one in front: not seen, not blurred)
+        bool below = false;
         const QList<EffectWindow *> all = effects->stackingOrder();
-        for (EffectWindow *w : all) {
-            if (w == front || w->isDeleted() || w->isMinimized() || !w->isOnCurrentDesktop() || w->isDesktop() || !w->window()) {
+        for (auto it = all.crbegin(); it != all.crend(); ++it) {
+            EffectWindow *w = *it;
+            if (w == front) {
+                below = true;
                 continue;
             }
-            const Rect frame = w->frameGeometry().roundedOut().adjusted(-1, -1, 1, 1);
-            const SurfaceInterface *surface = w->window()->surface();
-            // (an X11 program's own glass is not known here: the pulse goes on over it, at its cost)
-            if (surface && !surface->blurRegion().isEmpty()) {
-                region |= Region(frame);
-            } else if (w->decoration() && !w->decoration()->blurRegion().isEmpty()) {
-                region |= Region(frame) - Region(w->clientGeometry().roundedIn().adjusted(1, 1, -1, -1));
+            const WindowItem *item = w->windowItem();
+            if (!item || !item->isVisible() || w->isDesktop()) {
+                continue;
+            }
+            const QList<Item *> parts = item->childItems();
+            for (const Item *part : parts) {
+                if (qobject_cast<const BackgroundEffectItem *>(part) && !part->rect().isEmpty()) {
+                    const Region glass(edges(part->mapToScene(part->rect())));
+                    region |= below ? glass - hidden : glass;
+                }
+            }
+            const SurfaceItem *content = item->surfaceItem();
+            if (below && content && item->opacity() >= 1.0) {
+                hidden |= content->mapToScene(content->opaque()).roundedIn();
             }
         }
         return region;
@@ -573,15 +704,13 @@ private:
         if (found == m_runs.end()) {
             return;
         }
-        const RectF last = found->box;
-        const bool haloed = found->halo != nullptr;
+        Region last = found->lit;
+        if (!found->halos.isEmpty() && !w->isDeleted()) {
+            last |= band(w->frameGeometry());
+        }
+        effects->makeOpenGLContextCurrent(); // (its pictures go with it)
         m_runs.erase(found);
-        if (!last.isEmpty()) {
-            effects->addRepaint(last);
-        }
-        if (haloed && !w->isDeleted()) {
-            effects->addRepaint(w->frameGeometry().adjusted(-m_reach - 2, -m_reach - 2, m_reach + 2, m_reach + 2));
-        }
+        effects->addRepaint(last); // (of the screen: the window itself may not be seen any more)
     }
 
     // A picture laid at `device`, only inside the part of the screen being painted. KWin paints again only what changed
@@ -615,7 +744,7 @@ private:
     // glow ed in effetti era brutto... prova a farlo fisso glow, con il filo di luce più spesso che scorre intorno".
     // The fixed outline was the widget style's line, Aurora's glass thickness; this one is the compositor's, so it
     // can reach out of the window.) Drawn once into a picture for the window's size and kept.
-    void halo(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal strength, qreal breath)
+    void halo(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal strength)
     {
         const RectF frame = w->frameGeometry();
         if (strength <= 0.01 || frame.width() < 40 || frame.height() < 40) {
@@ -629,12 +758,10 @@ private:
             return;
         }
         const qint64 fieldKey = m_windowColours ? run.field.cacheKey() : 0;
-        if (!run.halo || run.haloSize != size || run.haloLeft != m_left || run.haloGain != m_gain || run.haloField != fieldKey || run.haloReach != m_reach
-            || run.haloShape != int(m_shape)) {
-            QImage picture(size, QImage::Format_ARGB32_Premultiplied);
-            picture.fill(Qt::transparent);
-            {
-                QPainter painter(&picture);
+        const Glow wanted{size, m_left, m_right, fieldKey, m_reach, m_gain, int(m_shape), {}};
+        auto kept = std::find(run.halos.begin(), run.halos.end(), wanted);
+        if (kept == run.halos.end()) {
+            const auto paint = [&](QPainter &painter) {
                 painter.setRenderHint(QPainter::Antialiasing, true);
                 painter.scale(size.width() / place.width(), size.height() / place.height());
                 painter.translate(M, M);
@@ -732,21 +859,37 @@ private:
                     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
                     painter.drawImage(QRectF(-run.pad / run.sx, -run.pad / run.sy, run.field.width() / run.sx, run.field.height() / run.sy), run.field);
                 }
-            }
+            };
+            const auto drawn = [&](const Rect &part) {
+                QImage picture(part.width(), part.height(), QImage::Format_ARGB32_Premultiplied);
+                picture.fill(Qt::transparent);
+                QPainter painter(&picture);
+                painter.translate(-part.x(), -part.y());
+                paint(painter);
+                return picture;
+            };
             if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
-                picture.save(dump + QStringLiteral("/edgelight-halo.png"));
+                drawn(Rect(QPoint(0, 0), size)).save(dump + QStringLiteral("/edgelight-halo.png"));
             }
-            run.halo = GLTexture::upload(picture);
-            run.haloSize = size;
-            run.haloLeft = m_left;
-            run.haloGain = m_gain;
-            run.haloField = fieldKey;
-            run.haloReach = m_reach;
-            run.haloShape = int(m_shape);
+            // (one for each size: a window across two screens of different scales had its glow made anew for one and
+            // then for the other at every step of the pulse. Those of another look, or of a size it no longer has, go)
+            run.halos.removeIf([&wanted](const Glow &one) {
+                return !one.sameLook(wanted);
+            });
+            while (run.halos.size() > 2) {
+                run.halos.removeFirst();
+            }
+            Glow made = wanted;
+            const QList<Rect> parts = along(size, unlit(frame).translated(-place.topLeft()), size.width() / place.width(), size.height() / place.height());
+            for (const Rect &part : parts) {
+                if (std::shared_ptr<GLTexture> texture = GLTexture::upload(drawn(part))) {
+                    made.pieces.append({part, texture});
+                }
+            }
+            run.halos.append(made);
+            kept = std::prev(run.halos.end());
         }
-        if (!run.halo) {
-            return;
-        }
+        const QList<Piece> pieces = kept->pieces;
         ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
         // (only inside the part of the screen being painted: see clipped())
         const auto draw = [&](const Region &where, qreal level) {
@@ -755,9 +898,12 @@ private:
             }
             const float a = float(std::clamp(level, 0.0, 1.0));
             binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
-            clipped(run.halo.get(), device, where, viewport, binder);
+            for (const Piece &piece : pieces) {
+                clipped(piece.picture.get(), piece.place.translated(device.topLeft()), where, viewport, binder);
+            }
         };
-        if (!outside()) {
+        const qreal breath = run.level;
+        if (!outside() || breath >= 1.0) {
             draw(deviceRegion, strength * breath);
             return;
         }
@@ -765,7 +911,7 @@ private:
         // pulse comes in over a few pixels. One pixel of the window painted again, and all its glass is blurred again.
         // (nor over another window's glass; and what is asked for in ask() holds all that changes here)
         Region held;
-        const Region holds = still(w);
+        const Region holds = run.still | edges(frame); // (the window where it is now: it may have moved since ask())
         for (const Rect &r : holds.rects()) {
             const Rect one = viewport.mapToDeviceCoordinatesAligned(RectF(r)).adjusted(-1, -1, 1, 1);
             if (one.intersects(device)) {
@@ -781,6 +927,17 @@ private:
             left = left - Region(ring);
         }
         draw(left, strength * breath);
+    }
+
+    // the parts of a picture of `size` that are not inside `empty` (the window's inside, scaled by sx and sy)
+    static QList<Rect> along(const QSize &size, const RectF &empty, qreal sx, qreal sy)
+    {
+        Region parts(Rect(QPoint(0, 0), size));
+        if (!empty.isEmpty()) {
+            parts -= RectF(empty.x() * sx, empty.y() * sy, empty.width() * sx, empty.height() * sy).roundedIn();
+        }
+        const QSpan<const Rect> rects = parts.rects();
+        return QList<Rect>(rects.begin(), rects.end());
     }
 
     void run(EffectWindow *w)
@@ -822,6 +979,10 @@ private:
             back->fadeStart = -1;
             back->since.start();
             back->skip = Lap + qint64(left * Rise);
+            back->at = -1;
+            back->litFrame = RectF();
+            back->fade = 1.0;
+            back->level = 1.0;
             w->addRepaintFull();
             return;
         }
@@ -836,31 +997,42 @@ private:
         w->addRepaintFull();
     }
 
-    // the light at `now` ms since the window took the focus, drawn over the window; where it was drawn
-    RectF light(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, qint64 now, qreal opacity)
+    // where the light is at the moment run.at
+    const Course &course(EffectWindow *w, Run &run) const
     {
         const RectF frame = w->frameGeometry();
-        if (frame.width() < 40 || frame.height() < 40) {
-            return RectF();
+        if (run.courseAt != run.at || run.courseFrame != frame) {
+            run.course = courseNow(w, run);
+            run.courseAt = run.at;
+            run.courseFrame = frame;
         }
-        const auto litRun = m_runs.constFind(w);
-        const Run *lit = litRun != m_runs.constEnd() ? &litRun.value() : nullptr;
+        return run.course;
+    }
+    Course courseNow(EffectWindow *w, Run &run) const
+    {
+        const qint64 now = run.at;
+        const RectF frame = w->frameGeometry();
+        if (frame.width() < 40 || frame.height() < 40) {
+            return Course();
+        }
         const bool maximized = w->window() && w->window()->maximizeMode() == MaximizeFull;
         const qreal radius = maximized ? 0.0 : 14.0; // (Breeze NG's windows, as the outline of ng/auroralights.h)
         const QRectF outline(0.5, 0.5, frame.width() - 1.0, frame.height() - 1.0);
-        if (outline.size() != m_pathSize || radius != m_pathRadius) {
-            m_path = QPainterPath();
-            m_path.addRoundedRect(outline, radius, radius);
-            m_pathSize = outline.size();
-            m_pathRadius = radius;
-            // where the laps start: the middle of the top
+        if (outline.size() != run.pathSize || radius != run.pathRadius) {
+            run.path = QPainterPath();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+            run.path.setCachingEnabled(true); // (its length, or it is measured again for each point)
+#endif
+            run.path.addRoundedRect(outline, radius, radius);
+            run.pathSize = outline.size();
+            run.pathRadius = radius;
             qreal best = 1e9;
             for (int i = 0; i < 400; ++i) {
-                const QPointF p = m_path.pointAtPercent(i / 400.0);
+                const QPointF p = run.path.pointAtPercent(i / 400.0);
                 const qreal d = std::abs(p.y() - outline.top()) * 10 + std::abs(p.x() - outline.center().x());
                 if (d < best) {
                     best = d;
-                    m_start = i / 400.0;
+                    run.start = i / 400.0;
                 }
             }
         }
@@ -872,40 +1044,34 @@ private:
         bool glow;
         if (now < Lap) {
             const qreal t = now / qreal(Lap);
-            head = m_start + (1.0 - std::pow(1.0 - t, 2.2));
+            head = run.start + (1.0 - std::pow(1.0 - t, 2.2));
             tail = 0.20 * (0.4 + 0.6 * std::sin(t * M_PI)); // (of the lap; longest half-way)
             strength = std::min(1.0, t / 0.08) * std::min(1.0, (1.0 - t) / 0.30);
             glow = false;
         } else {
             const qreal after = (now - Lap) / qreal(Slow);
-            head = m_start + after;
+            head = run.start + after;
             tail = 0.28;
             const qreal rise = std::min(1.0, (now - Lap) / qreal(Rise));
             strength = 0.55 * rise * rise * (3.0 - 2.0 * rise);
             glow = true;
         }
-        strength *= opacity * m_gain; // (the layers' alphas are kept within 1 by tone())
+        strength *= m_gain; // (the layers' alphas are kept within 1 by tone())
         if (strength <= 0.01) {
-            return RectF();
+            return Course();
         }
-        // the points of the lit part, tail to head, each with the way straight out of the window there; where that way
-        // turns, at the corners, closer to each other
-        struct Point {
-            QPointF at;
-            QPointF out;
-            qreal f; // (0 at the tail's end, 1 at the head)
-        };
+        // (where the way out of the window turns, at the corners, the points are closer to each other)
         const qreal corner = std::max(radius, 1.0);
         const QRectF inner = outline.adjusted(corner, corner, -corner, -corner);
         const auto pointAt = [&](qreal f) {
             qreal at = head - tail + tail * f;
             at -= std::floor(at);
-            const QPointF p = m_path.pointAtPercent(at);
+            const QPointF p = run.path.pointAtPercent(at);
             const QPointF out = p - QPointF(std::clamp(p.x(), inner.left(), inner.right()), std::clamp(p.y(), inner.top(), inner.bottom()));
             return Point{p, out / std::max(0.01, std::hypot(out.x(), out.y())), f};
         };
         const int count = glow ? 120 : 90;
-        const int closer = std::clamp(int(std::ceil(m_path.length() * tail / count / 2.0)), 2, 16);
+        const int closer = std::clamp(int(std::ceil(run.path.length() * tail / count / 2.0)), 2, 16);
         QList<Point> points{pointAt(0)};
         points.reserve(count + 8 * closer);
         for (int i = 1; i <= count; ++i) {
@@ -923,16 +1089,68 @@ private:
         }
         const qreal margin = glow ? std::max(12.0, 18.0 * m_reach / 14.0) : 12;
         box.adjust(-margin, -margin, margin, margin);
+        return Course{points, outline, box, strength, glow, maximized, radius};
+    }
+
+    // the part of the screen the light is on at the moment run.at, to be asked for
+    Region litPlace(EffectWindow *w, Run &run) const
+    {
+        const QRectF box = course(w, run).box;
+        const RectF frame = w->frameGeometry();
+        return box.isNull() ? Region() : band(frame) & RectF(box.translated(frame.x(), frame.y())).adjusted(-1, -1, 1, 1).roundedOut();
+    }
+
+    // the light at the moment run.at, drawn over the window
+    void light(const RenderViewport &viewport, const Region &deviceRegion, EffectWindow *w, Run &run, qreal opacity)
+    {
+        const RectF frame = w->frameGeometry();
+        const auto &[points, outline, box, strongest, glow, maximized, radius] = course(w, run);
+        const qreal strength = strongest * opacity;
+        if (box.isNull() || strength <= 0.01) {
+            return;
+        }
         const RectF place(frame.x() + box.x(), frame.y() + box.y(), box.width(), box.height());
         const Rect device = viewport.mapToDeviceCoordinatesAligned(place);
         if (device.width() < 1 || device.height() < 1) {
-            return RectF();
+            return;
         }
-        QImage picture(device.width(), device.height(), QImage::Format_ARGB32_Premultiplied);
+        if (run.light.at != run.at || run.light.device != device || run.light.scale != viewport.scale() || run.light.opacity != opacity) {
+            run.light = Lit{run.at, device, viewport.scale(), opacity, {}};
+            const qreal sx = device.width() / box.width(), sy = device.height() / box.height();
+            const QList<Rect> parts = along(QSize(device.width(), device.height()), unlit(frame).translated(-place.topLeft()), sx, sy);
+            const auto drawn = [&, &points = points, &outline = outline, &box = box, glow = glow, maximized = maximized, radius = radius](const Rect &part) {
+                return lightPicture(part, points, outline, box, strength, glow, maximized, radius, sx, sy, run);
+            };
+            for (const Rect &part : parts) {
+                if (std::shared_ptr<GLTexture> texture = GLTexture::upload(drawn(part))) {
+                    run.light.pieces.append({part, texture});
+                }
+            }
+            // (for tests: NG_EDGELIGHT_DUMP=folder keeps a picture of the first lap half-way round, and one of the glow)
+            if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
+                if (!glow && run.at > Lap * 0.45 && !m_dumped) {
+                    m_dumped = true;
+                    drawn(Rect(0, 0, device.width(), device.height())).save(dump + QStringLiteral("/edgelight.png"));
+                } else if (glow && run.at > Lap + Rise + 500 && !m_dumpedGlow) {
+                    m_dumpedGlow = true;
+                    drawn(Rect(0, 0, device.width(), device.height())).save(dump + QStringLiteral("/edgelight-glow.png"));
+                }
+            }
+        }
+        ShaderBinder binder(ShaderTrait::MapTexture);
+        for (const Piece &piece : std::as_const(run.light.pieces)) {
+            clipped(piece.picture.get(), piece.place.translated(device.topLeft()), deviceRegion, viewport, binder);
+        }
+    }
+
+    // one part of the light's picture (part: in the picture of the whole box, sx by sy pixels to one of the window's)
+    QImage lightPicture(const Rect &part, const QList<Point> &points, const QRectF &outline, const QRectF &box, qreal strength, bool glow, bool maximized, qreal radius, qreal sx,
+                        qreal sy, const Run &run) const
+    {
+        QImage picture(part.width(), part.height(), QImage::Format_ARGB32_Premultiplied);
         picture.fill(Qt::transparent);
-        const auto across = [&](const QPointF &p) {
-            return std::clamp((p.x() - outline.left()) / std::max(1.0, outline.width()), 0.0, 1.0);
-        };
+        // (the pieces of the light that come into this part, with room for the widest layer and the longest piece)
+        const QRectF near = QRectF(part.x() / sx + box.x(), part.y() / sy + box.y(), part.width() / sx, part.height() / sy).adjusted(-60, -60, 60, 60);
         // Each layer of the light (the wide soft glow, the narrower one, the line) is drawn on its own, as short pieces
         // that keep the light's colour and strength at each point: with flat ends, added up, so that where two pieces
         // meet their edges' part-covered pixels make one whole pixel. With round ends laid one over the other they
@@ -959,7 +1177,8 @@ private:
                 QPainter painter(&sheet);
                 painter.setRenderHint(QPainter::Antialiasing, true);
                 painter.setCompositionMode(QPainter::CompositionMode_Plus);
-                painter.scale(device.width() / box.width(), device.height() / box.height());
+                painter.translate(-part.x(), -part.y());
+                painter.scale(sx, sy);
                 painter.translate(-box.topLeft());
                 painter.setPen(Qt::NoPen);
                 const qreal half = layer.width / 2.0;
@@ -967,11 +1186,14 @@ private:
                 for (int i = 1; i < points.size(); ++i) {
                     const Point &from = points[i - 1];
                     const Point &to = points[i];
+                    if (!near.contains(from.at) && !near.contains(to.at)) {
+                        continue;
+                    }
                     const qreal f = to.f;
                     // the glow swells to its middle and dies away at both ends; the first lap grows to its head
                     const qreal a = glow ? strength * std::sin(f * M_PI) : strength * f * f;
                     const qreal white = glow || layer.width > 2.0 ? layer.white : layer.white + 0.6 * f * f;
-                    painter.setBrush(colourAt(lit, to.at, outline.width(), white, layer.alpha * a));
+                    painter.setBrush(colourAt(&run, to.at, outline.width(), white, layer.alpha * a));
                     painter.drawConvexPolygon(QPolygonF{from.at + from.out * half, to.at + to.out * half, to.at - to.out * in, from.at - from.out * in});
                 }
             }
@@ -982,32 +1204,17 @@ private:
             // the head: a small bloom
             QPainter painter(&picture);
             painter.setRenderHint(QPainter::Antialiasing, true);
-            painter.scale(device.width() / box.width(), device.height() / box.height());
+            painter.translate(-part.x(), -part.y());
+            painter.scale(sx, sy);
             painter.translate(-box.topLeft());
             QRadialGradient bloom(points.last().at, 7.0);
-            bloom.setColorAt(0, colourAt(lit, points.last().at, outline.width(), 0.6, 0.60 * strength));
-            bloom.setColorAt(1, colourAt(lit, points.last().at, outline.width(), 0.6, 0));
+            bloom.setColorAt(0, colourAt(&run, points.last().at, outline.width(), 0.6, 0.60 * strength));
+            bloom.setColorAt(1, colourAt(&run, points.last().at, outline.width(), 0.6, 0));
             painter.setPen(Qt::NoPen);
             painter.setBrush(bloom);
             painter.drawEllipse(points.last().at, 7.0, 7.0);
         }
-        // (for tests: NG_EDGELIGHT_DUMP=folder keeps a picture of the first lap half-way round, and one of the glow)
-        if (const QString dump = qEnvironmentVariable("NG_EDGELIGHT_DUMP"); !dump.isEmpty()) {
-            if (!glow && now > Lap * 0.45 && !m_dumped) {
-                m_dumped = true;
-                picture.save(dump + QStringLiteral("/edgelight.png"));
-            } else if (glow && now > Lap + Rise + 500 && !m_dumpedGlow) {
-                m_dumpedGlow = true;
-                picture.save(dump + QStringLiteral("/edgelight-glow.png"));
-            }
-        }
-        std::unique_ptr<GLTexture> texture = GLTexture::upload(picture);
-        if (!texture) {
-            return place;
-        }
-        ShaderBinder binder(ShaderTrait::MapTexture);
-        clipped(texture.get(), device, deviceRegion, viewport, binder);
-        return place;
+        return picture;
     }
 
     bool m_on = false;
@@ -1027,11 +1234,6 @@ private:
     QHash<EffectWindow *, Run> m_runs;
     QSet<EffectWindow *> m_new; // windows opened and not yet in front
     QTimer m_tick;
-    // the outline the light runs on, kept while the window keeps its size
-    QPainterPath m_path;
-    QSizeF m_pathSize;
-    qreal m_pathRadius = -1;
-    qreal m_start = 0;
 };
 
 KWIN_EFFECT_FACTORY_SUPPORTED(EdgeLightEffect, "metadata.json", return EdgeLightEffect::supported();)

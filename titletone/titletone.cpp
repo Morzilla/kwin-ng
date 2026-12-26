@@ -7,6 +7,7 @@
 #include <effect/effectwindow.h>
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
+#include <scene/windowitem.h>
 
 #include <KDecoration3/Decoration>
 #include <KService>
@@ -71,7 +72,7 @@ TitleToneEffect::TitleToneEffect()
     }
     m_later.setSingleShot(true);
     connect(&m_later, &QTimer::timeout, this, [this] {
-        // the windows whose time has come are painted again (that is when they are read); the timer is set for the next
+        // the windows whose time has come are read at the next frame, asked for here; the timer is set for the next
         const qint64 now = m_clock.elapsed();
         qint64 next = -1;
         for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
@@ -79,7 +80,11 @@ TitleToneEffect::TitleToneEffect()
                 continue;
             }
             if (now >= it->notBefore) {
-                it.key()->addRepaintFull();
+                // (a frame, with nothing in it to paint: the reading draws the window by itself. The whole window was
+                // painted again for it, its glass blurred again, every 600 ms for as long as anything moved in it)
+                if (it.key()->windowItem()) {
+                    it.key()->windowItem()->windowContainer()->scheduleFrame();
+                }
             } else if (next < 0 || it->notBefore < next) {
                 next = it->notBefore;
             }
@@ -166,6 +171,12 @@ void TitleToneEffect::want(EffectWindow *window)
 {
     auto found = m_windows.find(window);
     if (found == m_windows.end()) {
+        return;
+    }
+    // (nobody to tell: panels, popups, the desktop, programs with a title bar of their own. With a decoration it is asked
+    // again)
+    if (window->isDeleted() || !window->hasDecoration()) {
+        found->wanted = false;
         return;
     }
     found->wanted = true;

@@ -908,6 +908,7 @@ private:
         QPointer<Window> window; // the program's window this start is for: the first that came, and only that one
         QPointer<Window> waiting; // that window, there but kept unseen until the pre-screen is let go (a resize)
         QElapsedTimer since; // from the moment the start was told
+        qint64 lastProcess = 0; // the last process there was at that moment: the program's comes after it (see recognise())
         Chosen::Kind kind = Chosen::Skeleton; // what its pre-screen is: as the settings were when it began
         bool placed = false; // the pre-screen is where the program's window goes: remembered, or put there by the user
         bool byHand = false; // put there by the user
@@ -1169,6 +1170,7 @@ private:
         Start *start = begin(token, program, icon, service->name(), sure ? service->categories() : QStringList());
         start->alike = alike;
         start->sure = sure;
+        start->lastProcess = alike.isEmpty() ? 0 : lastProcess();
         keepBefore(start);
         if (!sure) {
             start->name = sameName ? service->name() : QString();
@@ -1235,6 +1237,13 @@ private:
     // without systemd its command is compared with those of the programs. Settings NG and System Monitor NG have the
     // icons of KDE's own: with both seen here before, their pre-screen was always the plain one, 900x600, and jumped to
     // the size of the window when that came (his find, 2026-12-24).
+    // (Only the processes made since the start are looked at: read whole, the environments of all there are kept the
+    // compositor for a fifth of a second on a busy machine, 600 of them, 2026-12-26.)
+    static qint64 lastProcess()
+    {
+        QFile file(QStringLiteral("/proc/loadavg"));
+        return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed().split(' ').last().toLongLong() : 0;
+    }
     bool recognise(Start *start)
     {
         const QByteArray wanted = "XDG_ACTIVATION_TOKEN=" + start->token.toUtf8();
@@ -1245,12 +1254,14 @@ private:
             QFile file(path);
             return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
         };
+        // (the numbers begin again at their highest: then all are looked at)
+        const qint64 after = lastProcess() >= start->lastProcess ? start->lastProcess : 0;
         QList<qint64> processes;
         const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted);
         for (const QString &entry : entries) {
             bool number = false;
             const qint64 pid = entry.toLongLong(&number);
-            if (number) {
+            if (number && pid > after) {
                 processes.append(pid);
             }
         }
@@ -2460,7 +2471,7 @@ public:
             || (w->window() == workspace()->activeWindow() && w->window() != start.window && (w->isNormalWindow() || w->isDialog()) && elsewhere(start, start.window));
     }
 
-    void paintOver(const RenderTarget &renderTarget, const RenderViewport &viewport)
+    void paintOver(const RenderTarget &renderTarget, const RenderViewport &viewport, const Region &deviceRegion)
     {
         if (m_starts.isEmpty()) {
             return;
@@ -2503,13 +2514,16 @@ public:
                     continue;
                 }
                 const RectF both = covered.intersected(w->expandedGeometry());
-                if (both.isEmpty()) {
+                // (only in the part of the screen being painted: elsewhere the window is there already, over the
+                // pre-screen, and drawn once more over itself its glass and its shadow became denser)
+                const Region part = deviceRegion & viewport.mapToDeviceCoordinatesAligned(both);
+                if (part.isEmpty()) {
                     continue;
                 }
                 WindowPaintData data;
                 // (not said to be transformed: the blur leaves out a window painted so, and the panel's menu came up over
                 // the pre-screen as clear glass, with nothing behind it blurred, 2026-12-15)
-                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSLUCENT, qEnvironmentVariableIsSet("NG_LAUNCH_OVER_ALL") ? Region::infinite() : Region(viewport.mapToDeviceCoordinatesAligned(both)), data); if (chatty()) { tell(QStringLiteral("   painted over: %1 %2,%3 %4x%5").arg(w->windowClass()).arg(both.x()).arg(both.y()).arg(both.width()).arg(both.height())); }
+                (void)effects->drawWindow(renderTarget, viewport, w, PAINT_WINDOW_TRANSLUCENT, qEnvironmentVariableIsSet("NG_LAUNCH_OVER_ALL") ? Region::infinite() : part, data); if (chatty()) { tell(QStringLiteral("   painted over: %1 %2,%3 %4x%5").arg(w->windowClass()).arg(both.x()).arg(both.y()).arg(both.width()).arg(both.height())); }
             }
         }
     }
@@ -2521,20 +2535,29 @@ public:
             return;
         }
         const Rect device = viewport.mapToDeviceCoordinatesAligned(m_shot.area);
-        const QSize whole = renderTarget.size();
-        const bool inside = device.width() > 0 && device.height() > 0 && device.x() >= 0 && device.y() >= 0 && device.x() + device.width() <= whole.width()
-            && device.y() + device.height() <= whole.height();
+        const bool inside = !device.isEmpty() && renderTarget.transformedRect().contains(device);
         if (m_shot.wanted) {
             if (!inside) {
                 return; // (another screen's painting, or a place that is on none: the timer in take() shows the window)
             }
-            // (kept without its alpha: what is on the screen hides what is under it wholly. Rows as in the film.)
-            QImage frame(device.width(), device.height(), QImage::Format_RGBX8888);
-            if (frame.isNull()) {
-                return;
+            // (copied by the graphics card, turned as the screen's own picture is: read back and sent up again it held
+            // the compositor up, and on a turned screen it was another place's, lying on its side. Kept without its
+            // alpha: what is on the screen hides what is under it wholly.)
+            const OutputTransform turned = renderTarget.transform();
+            const Rect from = turned.map(device, renderTarget.transformedSize());
+            m_shot.picture = GLTexture::allocate(renderTarget.texture() ? renderTarget.texture()->internalFormat() : GL_RGBA8, from.size());
+            if (m_shot.picture) {
+                GLFramebuffer copy(m_shot.picture.get());
+                if (copy.valid()) {
+                    copy.blitFromFramebuffer(from, Rect(QPoint(0, 0), from.size()), GL_NEAREST);
+                    m_shot.picture->setContentTransform(turned);
+                    m_shot.picture->bind();
+                    m_shot.picture->setSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ONE);
+                    m_shot.picture->unbind();
+                } else {
+                    m_shot.picture.reset();
+                }
             }
-            glReadPixels(device.x(), device.y(), device.width(), device.height(), GL_RGBA, GL_UNSIGNED_BYTE, frame.bits());
-            m_shot.picture = GLTexture::upload(frame);
             m_shot.wanted = false;
             if (!m_shot.picture) {
                 const auto taken = m_shot.taken, then = m_shot.then;
@@ -2598,7 +2621,7 @@ public:
         if (!effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen)) {
             return false;
         }
-        paintOver(renderTarget, viewport);
+        paintOver(renderTarget, viewport, deviceRegion);
         shot(renderTarget, viewport);
         // (a pre-screen that is growing is painted anew at every frame, the whole screen with it: it is not where its
         // window is; done growing, it is forgotten here, and one more frame shows it as it is)

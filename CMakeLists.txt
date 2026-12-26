@@ -36,4 +36,4 @@ target_link_libraries(ng_titletone PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF
 # NG Edge Light: a light runs round the edge of a window that takes the focus
 kcoreaddons_add_plugin(ng_edgelight INSTALL_NAMESPACE "kwin/effects/plugins")
 target_sources(ng_edgelight PRIVATE edgelight/edgelight.cpp)
-target_link_libraries(ng_edgelight PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KWin::kwin KDecoration3::KDecoration epoxy::epoxy)
+target_link_libraries(ng_edgelight PRIVATE Qt6::Core Qt6::Gui KF6::CoreAddons KF6::ConfigCore KWin::kwin epoxy::epoxy)
