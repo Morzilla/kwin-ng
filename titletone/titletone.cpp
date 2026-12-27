@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "titletone.h"
 
+#include <compositor.h>
 #include <core/rendertarget.h>
 #include <core/renderviewport.h>
 #include <effect/effecthandler.h>
 #include <effect/effectwindow.h>
+#include <opengl/eglcontext.h>
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
+#include <scene/itemrenderer.h>
+#include <scene/surfaceitem.h>
 #include <scene/windowitem.h>
+#include <scene/workspacescene.h>
 
 #include <KDecoration3/Decoration>
 #include <KService>
@@ -30,6 +35,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace KWin
 {
@@ -38,11 +44,12 @@ namespace
 {
 const int Rows = 3; // how deep the strip is, in logical pixels: the first rows of the content, as they are
 const int Spread = 20; // a pixel takes the middle value of the 2 * Spread + 1 around it across the width
-const qint64 Pause = 600; // ms between two readings of one window
+const qint64 Pause = 300; // ms between two readings of one window (600 until 2026-12-28, when each still held KWin up)
+const qint64 DarkPause = 600; // and of one whose top is taken as moving
 const qint64 Settle = 350; // ms a new window is left alone before its first reading
 const qint64 Confirm = 220; // ms after which a new reading is read again, to see that it stays
 // A window in its first seconds is read at a quicker pace: it is then that it shows its real top (Elisa comes up as
-// plain glass and lays its coloured header a tenth of a second later), and at the usual pace, a pause of 600 ms and
+// plain glass and lays its coloured header a tenth of a second later), and at the usual pace, a pause and
 // then the confirmation, its title bar kept the theme's colour for most of a second after the header was there
 // (filmed 2026-12-15: header at 1.17 s, bar from 1.9 s). A film that starts at once is still told apart: it does not
 // confirm, whatever the pace.
@@ -59,8 +66,14 @@ QString chattyFile()
     return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-titletone/debug");
 }
 #define Chatty (ChattyByEnvironment || QFileInfo::exists(chattyFile()))
-const int Restless = 3; // after so many readings in a row that did not stay, the top of the window is taken as moving
-const int Still = 10; // and after so many in a row that agree (some six seconds), as still again: a film that waits a moment at the end of its loop is not still
+// When the top of a window is taken as moving (a film): by how long it has gone on changing, not by a count of readings.
+// Three readings in a row that differed were enough, a third of a second in a window just opened: Elisa, whose header
+// fades from one cover to the next, had the dark bar of a film over its grey header for seven seconds (2026-12-27).
+const qint64 Moving = 3000; // ms of change without a rest; and never in a window's first seconds (Young)
+const qint64 Drifting = 4000; // ms of a bar that had to follow all the time, each reading nearly the one before: a slow scene
+const qint64 Still = 6000; // ms without a change after which it is taken as still again: a film that waits a moment at the end of its loop is not still
+const qint64 InHand = 30; // ms between two readings while the window is resized: at every new size its program draws, or nearly
+const qint64 AfterHand = 1200; // ms after a change of size in which the readings come at the quick pace
 
 }
 
@@ -93,9 +106,15 @@ TitleToneEffect::TitleToneEffect()
             m_later.start(next - now + 5);
         }
     });
+    m_ready.setInterval(3);
+    connect(&m_ready, &QTimer::timeout, this, &TitleToneEffect::collect);
     connect(effects, &EffectsHandler::windowAdded, this, &TitleToneEffect::watch);
     connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *window) {
-        m_windows.remove(window);
+        auto found = m_windows.find(window);
+        if (found != m_windows.end()) {
+            drop(*found);
+            m_windows.erase(found);
+        }
     });
     const auto windows = effects->stackingOrder();
     for (EffectWindow *window : windows) {
@@ -108,6 +127,7 @@ TitleToneEffect::~TitleToneEffect()
     // (the decorations outlive the effect: without this each window kept the last row it was given)
     for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
         EffectWindow *window = it.key();
+        drop(*it);
         if (it->told && !it->tone.isNull() && !window->isDeleted() && window->decoration()) {
             window->decoration()->setProperty("ngTopTone", QImage());
         }
@@ -125,16 +145,21 @@ void TitleToneEffect::watch(EffectWindow *window)
         return;
     }
     // a window that has just opened shows nothing of its own yet (a black or a white sheet, a splash): it is not read
-    // in its first moments, and what is read is taken only when a second reading agrees (see read())
+    // in its first moments, and what is read is taken only when a second reading agrees (see judge())
     Watched fresh;
     fresh.notBefore = m_clock.elapsed() + Settle;
     fresh.born = m_clock.elapsed();
     m_windows.insert(window, fresh);
     connect(window, &EffectWindow::windowDamaged, this, &TitleToneEffect::want);
     // (let go after a move or a resize: read now, see paintScreen)
-    connect(window, &EffectWindow::windowFinishUserMovedResized, this, &TitleToneEffect::want);
-    connect(window, &EffectWindow::windowFrameGeometryChanged, this, [this](EffectWindow *changed) {
-        want(changed);
+    connect(window, &EffectWindow::windowFinishUserMovedResized, this, &TitleToneEffect::soon);
+    connect(window, &EffectWindow::windowFrameGeometryChanged, this, [this](EffectWindow *changed, const RectF &before) {
+        // (another size, in the user's hand or not (maximised, laid on a tile): another row, read at once)
+        if (before.size() != changed->frameGeometry().size()) {
+            soon(changed);
+        } else {
+            want(changed);
+        }
     });
     connect(window, &EffectWindow::windowDecorationChanged, this, [this](EffectWindow *changed) {
         auto found = m_windows.find(changed);
@@ -145,6 +170,7 @@ void TitleToneEffect::watch(EffectWindow *window)
             // have, some six seconds: for that long the new decoration had no tone, where the old one had the dark
             // bar; review of 2026-12-15.) The readings go on as they were.
             if (found->told && !changed->isDeleted() && changed->decoration()) {
+                changed->decoration()->setProperty("ngTopToneAtOnce", false);
                 changed->decoration()->setProperty("ngTopTone", found->tone);
             } else {
                 found->told = false; // (no decoration now, or nothing told yet)
@@ -163,6 +189,22 @@ void TitleToneEffect::watch(EffectWindow *window)
         if (!window->isDeleted() && window->decoration()) {
             window->decoration()->setProperty("ngTopTone", before);
         }
+    }
+    want(window);
+}
+
+// the window has another size: the next reading comes at once, and those of the next second at the quick pace
+void TitleToneEffect::soon(EffectWindow *window)
+{
+    auto found = m_windows.find(window);
+    if (found == m_windows.end()) {
+        return;
+    }
+    const qint64 now = m_clock.elapsed();
+    found->resizedAt = now;
+    // (not a window in its first moments, nor one taken as moving, whose readings keep their slow pace)
+    if (!found->dark && now - found->born >= Settle) {
+        found->notBefore = qMin(found->notBefore, qMax(now, found->readAt + InHand));
     }
     want(window);
 }
@@ -190,14 +232,20 @@ bool TitleToneEffect::isActive() const
 {
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
-        if (!it.key()->isDeleted() && (it.key()->isUserMove() || it.key()->isUserResize())) {
-            continue; // (not read while it is in the user's hand: see paintScreen)
+        if (inHand(it.key(), *it)) {
+            continue; // (not read: see paintScreen)
         }
         if ((it->wanted && now >= it->notBefore) || settled(it.key(), *it)) {
             return true;
         }
     }
     return false;
+}
+
+// a window in the user's hand that is not to be read until it is let go
+bool TitleToneEffect::inHand(const EffectWindow *window, const Watched &state) const
+{
+    return !window->isDeleted() && (window->isUserMove() || (window->isUserResize() && state.dark));
 }
 
 bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen)
@@ -208,27 +256,31 @@ bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const Render
     const qint64 now = m_clock.elapsed();
     for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
         const bool isSettled = settled(it.key(), *it);
-        // A window in the user's hand, being moved or resized, is not read: its top is what it was, and the reading
-        // draws the window once more, off screen, through the other effects, the blur among them, which then has the
-        // wrong picture behind the window for the frame on the screen: the window flickered between see-through and
-        // opaque while it was dragged, at every reading (Kontact, 2026-12-15; a window just opened is read every
-        // 90 ms). It is read when it is let go.
-        if (!it.key()->isDeleted() && (it.key()->isUserMove() || it.key()->isUserResize())) {
+        // A window being moved is not read: its top is what it was. One being resized is: its program draws a new top
+        // for each size, and the bar kept the old one, stretched, until some hundreds of milliseconds after it was let
+        // go (2026-12-27). It was not read then because the reading drew the window once more through the other
+        // effects, the blur among them, which then had the wrong picture behind the window for the frame on the screen:
+        // the window flickered between see-through and opaque (Kontact, 2026-12-15). Now what the program drew is read
+        // by itself, without them (see draw()), and without waiting for the graphics card (see judge()).
+        if (inHand(it.key(), *it)) {
             if (it->wanted || isSettled) {
                 it->wanted = true;
                 it->notBefore = qMax(it->notBefore, now + 150);
             }
             continue;
         }
+        if (it->strip && !isSettled) {
+            continue; // (one is on its way; what it says decides when the next is wanted)
+        }
         if ((it->wanted && now >= it->notBefore) || isSettled) {
+            const bool resized = !it.key()->isDeleted() && it.key()->isUserResize();
             it->wanted = false;
-            it->notBefore = now + (now - it->born < Young ? YoungPause : Pause);
-            it->trustNow = isSettled;
-            read(it.key(), *it);
+            it->readAt = now;
+            it->notBefore = now + (resized ? InHand : now - it->born < Young ? YoungPause : Pause);
+            read(it.key(), *it, isSettled);
             if (isSettled) {
                 // (once, whatever the reading came to: a window that cannot be read is not asked again at every frame)
                 it->trusted = true;
-                it->trustNow = false;
             }
             if (it->wanted) {
                 want(it.key()); // (a reading to be confirmed: the timer brings the window back)
@@ -253,23 +305,29 @@ QImage fitted(const QImage &tone, int width)
     return tone.isNull() || tone.width() == width ? tone : tone.scaled(width, tone.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
-// two readings that say the same: both nothing, or the same width and nearly the same colours
-bool agree(const QImage &a, const QImage &b)
+// Two readings that say the same: both nothing, or nearly the same colours (apart: levels of a channel, as a mean). Read
+// at two sizes of the window, they are compared at the width of one of them: they never agreed before, and each size a
+// window was given counted as a change of its top.
+bool agree(const QImage &a, const QImage &other, int apart = 3)
 {
-    if (a.isNull() || b.isNull()) {
-        return a.isNull() && b.isNull();
+    if (a.isNull() || other.isNull()) {
+        return a.isNull() && other.isNull();
     }
-    if (a.width() != b.width()) {
-        return false; // (also a plain bar against a real row: the row has to be confirmed by a second one)
+    if ((a.width() < 8) != (other.width() < 8)) {
+        return false; // (the plain dark bar against a real row)
+    }
+    const QImage b = fitted(other, a.width());
+    if (b.isNull()) {
+        return false;
     }
     const QRgb *one = reinterpret_cast<const QRgb *>(a.constScanLine(0));
-    const QRgb *other = reinterpret_cast<const QRgb *>(b.constScanLine(0));
-    qint64 apart = 0;
+    const QRgb *two = reinterpret_cast<const QRgb *>(b.constScanLine(0));
+    qint64 sum = 0;
     int count = 0;
     for (int x = 0; x < a.width(); x += 3, ++count) {
-        apart += qAbs(qRed(one[x]) - qRed(other[x])) + qAbs(qGreen(one[x]) - qGreen(other[x])) + qAbs(qBlue(one[x]) - qBlue(other[x]));
+        sum += qAbs(qRed(one[x]) - qRed(two[x])) + qAbs(qGreen(one[x]) - qGreen(two[x])) + qAbs(qBlue(one[x]) - qBlue(two[x]));
     }
-    return count > 0 && apart <= qint64(count) * 9;
+    return count > 0 && sum <= qint64(count) * 3 * apart;
 }
 
 // the same to the eye, column by column: two levels, the grain of a dither
@@ -289,7 +347,69 @@ bool same(const QImage &a, const QImage &b)
 }
 }
 
-void TitleToneEffect::read(EffectWindow *window, Watched &state)
+struct TitleToneEffect::Strip
+{
+    GLuint buffer = 0;
+    GLsync fence = nullptr;
+    QSize size;
+    ~Strip() // (with the context current)
+    {
+        if (fence) {
+            glDeleteSync(fence);
+        }
+        if (buffer) {
+            glDeleteBuffers(1, &buffer);
+        }
+    }
+};
+
+void TitleToneEffect::drop(Watched &state)
+{
+    if (state.strip) {
+        effects->makeOpenGLContextCurrent();
+        state.strip.reset();
+    }
+}
+
+// What the program itself has drawn, at the top of its window: its surface alone, by the scene's own renderer. Not
+// through the effects, which take a second drawing of the window for one more frame of it.
+bool TitleToneEffect::draw(EffectWindow *window, GLFramebuffer *target, const RectF &strip)
+{
+    RenderTarget stripTarget(target);
+    const WindowItem *item = window->windowItem();
+    SurfaceItem *surface = item ? item->surfaceItem() : nullptr;
+    RenderDevice *device = Compositor::self() ? Compositor::self()->primaryDevice() : nullptr;
+    ItemRenderer *renderer = surface && device && effects->scene() ? effects->scene()->renderer(device) : nullptr;
+    bool drawn = false;
+    GLFramebuffer::pushFramebuffer(target);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (renderer && renderer->context() == EglContext::currentContext()) {
+        // (the surface's place is told from the window's own corner)
+        const RenderViewport viewport(strip.translated(-window->frameGeometry().topLeft()), 1.0, stripTarget, QPoint());
+        drawn = renderer->renderItem(stripTarget, viewport, surface, 0, Region::infinite(), WindowPaintData(), {}, {});
+    } else if (!window->isUserMove() && !window->isUserResize()) {
+        // (a screen of another graphics card: as it was done before, and never with the window in the user's hand.
+        // Drawn as a transformed window, the blur leaves it alone, unless another effect asked for it always: then it
+        // kept this strip for the background of the window, and the window flickered. Not asked for while it is read.)
+        const RenderViewport viewport(strip, 1.0, stripTarget, QPoint());
+        WindowPaintData data;
+        const QVariant blurred = window->data(WindowForceBlurRole);
+        if (blurred.toBool()) {
+            window->setData(WindowForceBlurRole, QVariant());
+        }
+        drawn = effects->drawWindow(stripTarget, viewport, window, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
+        if (blurred.toBool()) {
+            window->setData(WindowForceBlurRole, blurred);
+        }
+    }
+    GLFramebuffer::popFramebuffer();
+    return drawn;
+}
+
+// The strip is drawn and its copying to the main memory begun; collect() takes it up when the graphics card has done it,
+// some milliseconds later. Waited for here, KWin stood still until the whole frame had been painted, glass and all.
+void TitleToneEffect::read(EffectWindow *window, Watched &state, bool atOnce)
 {
     if (window->isDeleted() || !window->hasDecoration() || !window->decoration() || window->isMinimized()) {
         if (Chatty) {
@@ -312,29 +432,78 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     if (!target.valid()) {
         return;
     }
-    RenderTarget stripTarget(&target);
-    RenderViewport stripViewport(strip, 1.0, stripTarget, QPoint());
+    if (!draw(window, &target, strip)) {
+        return;
+    }
+    state.strip = std::make_shared<Strip>();
+    state.strip->size = size;
     GLFramebuffer::pushFramebuffer(&target);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    WindowPaintData data;
-    // (Drawn as a transformed window, the blur leaves it alone, unless another effect asked for it always: then it kept
-    // this strip for the background of the window, and the window flickered. Not asked for while it is read.)
-    const QVariant blurred = window->data(WindowForceBlurRole);
-    if (blurred.toBool()) {
-        window->setData(WindowForceBlurRole, QVariant());
-    }
-    const bool drawn = effects->drawWindow(stripTarget, stripViewport, window, PAINT_WINDOW_TRANSFORMED | PAINT_WINDOW_TRANSLUCENT, Region::infinite(), data);
-    if (blurred.toBool()) {
-        window->setData(WindowForceBlurRole, blurred);
-    }
+    glGenBuffers(1, &state.strip->buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, state.strip->buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, size.width() * size.height() * 4, nullptr, GL_STREAM_READ);
+    glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     GLFramebuffer::popFramebuffer();
-    if (!drawn) {
-        return;
+    state.strip->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (atOnce) {
+        const std::shared_ptr<Strip> done = std::move(state.strip);
+        QImage tone;
+        if (rowOf(window, *done, &tone)) {
+            judge(window, state, tone, true);
+        }
+    } else if (!m_ready.isActive()) {
+        m_ready.start();
     }
-    const QImage image = texture->toImage().convertToFormat(QImage::Format_RGBA8888);
+}
+
+// the strips the graphics card has finished
+void TitleToneEffect::collect()
+{
+    bool waiting = false, current = false;
+    for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
+        if (!it->strip) {
+            continue;
+        }
+        if (!current) {
+            effects->makeOpenGLContextCurrent();
+            current = true;
+        }
+        const GLenum state = glClientWaitSync(it->strip->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        if (state == GL_TIMEOUT_EXPIRED && m_clock.elapsed() - it->readAt < 1000) {
+            waiting = true;
+            continue;
+        }
+        const std::shared_ptr<Strip> done = std::move(it->strip);
+        EffectWindow *window = it.key();
+        QImage tone;
+        if (state != GL_TIMEOUT_EXPIRED && state != GL_WAIT_FAILED && !window->isDeleted() && window->decoration() && rowOf(window, *done, &tone)) {
+            judge(window, *it, tone, false);
+        }
+        if (it->wanted) {
+            want(window); // (to be read again, or it was painted again meanwhile)
+        }
+    }
+    if (!waiting) {
+        m_ready.stop();
+    }
+}
+
+// the row of colours in a strip that has been read, null when there is none to continue; false: it cannot be told
+bool TitleToneEffect::rowOf(EffectWindow *window, const Strip &strip, QImage *row)
+{
+    QImage image(strip.size, QImage::Format_RGBA8888);
     if (image.isNull() || image.width() < 2 * Spread + 1 || image.height() < Rows) {
-        return;
+        return false;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, strip.buffer);
+    const void *data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, image.sizeInBytes(), GL_MAP_READ_BIT);
+    if (data) {
+        std::memcpy(image.bits(), data, image.sizeInBytes());
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (!data) {
+        return false;
     }
 
     // One row of colours as wide as the window, for the decoration to draw down its title bar: the bar then meets the
@@ -368,7 +537,7 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
             column[x * 3 + c] = uchar(channel[c][Rows / 2]);
         }
     }
-    const double alpha = double(alphaSum) / (255.0 * Rows * width);
+    const double alpha = double(alphaSum) / (255.0 * Rows * width) * window->opacity();
     QImage tone;
     if (!holes && alpha >= 0.97) {
         // (the outermost pixels belong to the window's edge, an outline or a rounded corner: the colour beside them)
@@ -378,7 +547,7 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
         }
         tone = QImage(width, 1, QImage::Format_RGB32);
         if (tone.isNull()) {
-            return; // (no memory for it: its row cannot be written; the decoration keeps what it was told)
+            return false; // (no memory for it: its row cannot be written; the decoration keeps what it was told)
         }
         QRgb *out = reinterpret_cast<QRgb *>(tone.scanLine(0));
         int around[2 * Spread + 1];
@@ -435,6 +604,30 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
                                                                                 .arg(width)
                                                                                 .arg(QColor(tone.pixel(0, 0)).name(), QColor(tone.pixel(width / 2, 0)).name(), QColor(tone.pixel(width - 1, 0)).name()));
     }
+    *row = tone;
+    return true;
+}
+
+// what a reading means for the bar
+void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &tone, bool trust)
+{
+    const qint64 now = m_clock.elapsed();
+    const bool young = now - state.born < Young;
+    const bool resized = window->isUserResize();
+    const bool steady = state.seen && agree(tone, state.last); // (as the reading before it)
+    const bool alike = steady && same(tone, state.last);
+    const qint64 lastAt = state.seenAt;
+    state.last = tone;
+    state.seen = true;
+    state.seenAt = now;
+    const auto again = [&](qint64 wait) {
+        state.wanted = true;
+        state.notBefore = now + wait;
+    };
+    const auto atRest = [&] {
+        state.restlessSince = -1;
+        state.steadySince = -1;
+    };
     // A window that NG Launch has been holding back until its look settled is about to be shown: this reading is
     // of that settled look, and is taken at once. Waiting for the first moments to pass and for a second reading to
     // agree, as below, the window came up under a title bar still in the theme's colour, the pre-screen's, and took
@@ -445,101 +638,148 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state)
     // that agrees with what was kept settles it; after those seconds the readings decide, as for any window.
     if (state.fromKept) {
         // (a window made larger since it came, maximized for one, has the same row at another width)
-        if (agree(tone, tone.isNull() ? state.tone : fitted(state.tone, tone.width()))) {
+        if (agree(tone, state.tone)) {
             state.fromKept = false;
-            judge(window, true);
-        } else if (m_clock.elapsed() - state.born < Young) {
-            state.unsure = QImage();
-            state.confirming = false;
-            state.wanted = true;
-            state.notBefore = m_clock.elapsed() + 2 * YoungPause;
+            keptWas(window, true);
+        } else if (young) {
+            again(2 * YoungPause);
             return;
         } else {
             state.fromKept = false;
-            judge(window, false);
+            keptWas(window, false);
         }
     }
-    if (state.trustNow) {
-        state.unsure = QImage();
-        state.confirming = false;
-        state.misses = 0;
-        state.calm = 0;
-        tell(window, state, tone);
+    if (trust) {
+        atRest();
+        state.dark = false;
+        state.followedSince = -1;
+        tell(window, state, tone, false);
         return;
     }
-    // A new reading is taken only when the next one, a moment later, agrees with it: a window is often on its way to
-    // something else (the empty sheet before its first picture, a page that is loading, a fade), and a bar that
-    // followed each step flashed
-    if (state.told && agree(tone, state.tone)) {
-        // Nearly what the bar has. The little that is left is taken too, once it stays: a header that fades in was
-        // read a moment before its end, the last steps were "the same", and the bar stopped six levels short of the
-        // window under it, a line to the eye in the dark part of Elisa's header (2026-12-16)
-        state.misses = 0;
-        if (same(tone, state.tone)) {
-            state.unsure = QImage();
-            state.confirming = false;
+
+    // The bar is the plain dark one of a window whose top does not stay: until it has been the same for a while. Compared
+    // with the first of that while, not each with the one before: two frames of a slow scene are alike, and the bar went
+    // back and forth.
+    if (state.dark) {
+        if (state.calmSince < 0 || !agree(tone, state.calm)) {
+            state.calmSince = now;
+            state.calm = tone;
+        } else if (now - state.calmSince >= Still) {
+            state.dark = false;
+            state.calm = QImage();
+            state.followedSince = -1;
+            atRest();
+            tell(window, state, tone, false);
             return;
         }
-        if (state.confirming && same(tone, state.unsure)) {
-            state.unsure = QImage();
-            state.confirming = false;
-            tell(window, state, tone);
-            return;
-        }
-        state.notBefore = m_clock.elapsed() + (state.confirming ? Pause : Confirm);
-        state.confirming = true;
-        state.unsure = tone;
-        state.wanted = true;
+        again(DarkPause);
         return;
     }
-    if (state.confirming && agree(tone, state.unsure)) {
-        // (a window taken as moving needs more than one pair that agrees to be taken as still again: two frames of
-        // a slow scene are alike, and the bar went back and forth)
-        if (state.misses >= Restless && ++state.calm < Still) {
-            state.unsure = tone;
-            state.wanted = true;
-            state.notBefore = m_clock.elapsed() + Pause;
+
+    const bool rows = state.told && !tone.isNull() && !state.tone.isNull(); // (from colours to colours)
+    // While it is resized, and for a moment after, the bar goes along with the top of the window, reading by reading and
+    // without the fade: each differs little from the one before. A top that is suddenly another one (a film, a
+    // page that came just then) has to stay, as ever.
+    if (resized || now - state.resizedAt < AfterHand) {
+        if (rows && agree(tone, state.tone, 14)) {
+            tell(window, state, tone, true);
+            if (!resized) {
+                atRest();
+                if (!alike) {
+                    again(YoungConfirm);
+                }
+            }
             return;
         }
-        state.confirming = false;
-        state.unsure = QImage();
-        state.misses = 0;
-        state.calm = 0;
-        tell(window, state, tone);
+        if (resized && !steady) {
+            again(4 * InHand); // (nor does it count as moving: it is the hand that changes it)
+            return;
+        }
+    }
+
+    if (state.told && same(tone, state.tone)) {
+        // (what the bar has)
+        atRest();
+        state.followedSince = -1;
         return;
     }
-    state.calm = 0;
+    if (steady) {
+        // A new top is taken only when the next reading, a moment later, agrees with it: a window is often on its way to
+        // something else (the empty sheet before its first picture, a page that is loading, a fade), and a bar that
+        // followed each step flashed. The longer it had been changing, the longer it has to stay.
+        if (state.steadySince < 0) {
+            state.steadySince = lastAt;
+        }
+        const qint64 hold = state.restlessSince < 0 ? 0 : qMin<qint64>(250, (state.steadySince - state.restlessSince) / 2);
+        if (now - state.steadySince < hold) {
+            again(YoungConfirm);
+            return;
+        }
+        const bool near = rows && agree(tone, state.tone, 14);
+        // (a slow scene: each reading nearly the one before, and the bar after it for as long as it plays)
+        if (!near || state.followedSince < 0 || now - state.followedAt > 1200) {
+            state.followedSince = now;
+        }
+        state.followedAt = now;
+        if (now - state.followedSince >= Drifting && !young) {
+            darken(window, state);
+            return;
+        }
+        atRest();
+        tell(window, state, tone, near && now - state.followedSince > 0);
+        if (!alike) {
+            // (The little that is left is taken too, once it stays: a header that fades in was read a moment before its
+            // end, the last steps were "the same", and the bar stopped six levels short of the window under it, a line
+            // to the eye in the dark part of Elisa's header, 2026-12-16)
+            again(Confirm);
+        }
+        return;
+    }
+    state.steadySince = -1;
     // The top of the window does not stay (a film, an animation right under the title bar): a bar that took a frame
     // now and then would be a stale stripe of the picture. It becomes a plain dark bar, as players have around a
-    // film, until two readings agree again (the film paused or ended). Then the readings also come at the slow pace.
-    const bool again = state.confirming; // this reading was itself the confirming one, and it did not agree
-    if (again) {
-        ++state.misses;
+    // film, until the film has stopped. Then the readings also come at the slow pace.
+    if (state.restlessSince < 0) {
+        state.restlessSince = now;
+    } else if (now - state.restlessSince >= Moving && !young) {
+        darken(window, state);
+        return;
     }
-    const bool moving = state.misses >= Restless;
-    if (moving) {
-        QImage dark(2, 1, QImage::Format_RGB32);
-        dark.fill(QColor(14, 15, 18));
-        tell(window, state, dark);
-    }
-    state.confirming = true;
-    state.unsure = tone;
-    state.wanted = true;
-    // (one short wait for the reading that confirms; a reading that failed to confirm waits the usual pause, or a
-    // window that changes at every frame would be read at the short pace for as long as it does)
-    const bool young = m_clock.elapsed() - state.born < Young;
-    state.notBefore = m_clock.elapsed() + (moving ? Pause : again ? (young ? YoungPause : Pause) : young ? YoungConfirm : Confirm);
+    again(young || now - state.resizedAt < AfterHand ? YoungConfirm : Confirm);
 }
 
-void TitleToneEffect::tell(EffectWindow *window, Watched &state, const QImage &tone)
+void TitleToneEffect::darken(EffectWindow *window, Watched &state)
+{
+    QImage dark(2, 1, QImage::Format_RGB32);
+    dark.fill(QColor(14, 15, 18));
+    state.dark = true;
+    state.calmSince = -1;
+    state.restlessSince = -1;
+    state.steadySince = -1;
+    state.wanted = true;
+    state.notBefore = m_clock.elapsed() + DarkPause;
+    tell(window, state, dark, false);
+}
+
+// atOnce: without the decoration's fade from one row to the other (Breeze NG; a decoration that does not know of it
+// fades each time)
+void TitleToneEffect::tell(EffectWindow *window, Watched &state, const QImage &tone, bool atOnce)
 {
     if (state.told && state.tone == tone) {
+        if (state.unkept && !window->isUserResize()) {
+            state.unkept = false;
+            keep(window, tone);
+        }
         return;
     }
     state.told = true;
     state.tone = tone;
+    window->decoration()->setProperty("ngTopToneAtOnce", atOnce);
     window->decoration()->setProperty("ngTopTone", tone);
-    keep(window, tone);
+    state.unkept = window->isUserResize(); // (it writes files: not at every step of a resize, but once it is let go)
+    if (!state.unkept) {
+        keep(window, tone);
+    }
 }
 
 // ---- what each program's title bar was, kept from one start to the next
@@ -679,7 +919,7 @@ void TitleToneEffect::followLook(QSettings &index)
 }
 
 // whether the row kept from the program's last start was right for this one
-void TitleToneEffect::judge(EffectWindow *window, bool right)
+void TitleToneEffect::keptWas(EffectWindow *window, bool right)
 {
     const QString program = programOf(window);
     if (program.isEmpty()) {

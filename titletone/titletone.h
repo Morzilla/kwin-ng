@@ -10,10 +10,14 @@
 #include <QList>
 #include <QTimer>
 
+#include <memory>
+
 class QSettings;
 
 namespace KWin
 {
+
+class GLFramebuffer;
 
 // Reads a thin strip at the top of each decorated window's content and sets it on the window's decoration as the
 // dynamic property "ngTopTone": an image one row high and as wide as the window, the colours of that strip from left
@@ -37,33 +41,52 @@ public:
     }
 
 private:
+    struct Strip; // a strip on its way from the graphics card
     struct Watched {
         bool wanted = true; // to be read at the next paint
         qint64 notBefore = 0; // not before this time (ms of m_clock)
-        QImage unsure; // a reading that differs from what the decoration was told, waiting for the next to agree
-        bool confirming = false;
-        int misses = 0; // readings in a row that the next one did not confirm
-        int calm = 0; // while taken as moving: readings in a row that agreed
-        QImage tone;
+        qint64 readAt = -1000000; // when it was last read
+        std::shared_ptr<Strip> strip; // the reading on its way
+        QImage last; // what the last reading said
+        bool seen = false; // (there was one)
+        qint64 seenAt = 0;
+        qint64 resizedAt = -1000000; // when it last had another size, or was let go
+        qint64 restlessSince = -1; // no two readings in a row have agreed since
+        qint64 steadySince = -1; // the readings have agreed since
+        qint64 followedSince = -1; // the bar has gone along with a slow change since
+        qint64 followedAt = 0;
+        bool dark = false; // taken as moving: the bar is the plain dark one
+        QImage calm; // and this is what its top has been since calmSince
+        qint64 calmSince = -1;
+        QImage tone; // what the decoration was told
         bool told = false;
+        bool unkept = false; // told while the window was resized, and not yet written down for its program's next start
         bool trusted = false; // NG Launch said the window's look has settled, and the reading made on that was taken
-        bool trustNow = false; // the reading being made is that one
         qint64 born = 0; // when the window came (ms of m_clock)
         bool fromKept = false; // its tone is the one kept from the program's last start, not yet seen again in a reading
     };
     void watch(EffectWindow *window);
     void want(EffectWindow *window);
-    void read(EffectWindow *window, Watched &state);
-    void tell(EffectWindow *window, Watched &state, const QImage &tone);
+    void soon(EffectWindow *window);
+    void read(EffectWindow *window, Watched &state, bool atOnce);
+    bool draw(EffectWindow *window, GLFramebuffer *target, const RectF &strip);
+    void collect();
+    void drop(Watched &state);
+    static bool rowOf(EffectWindow *window, const Strip &strip, QImage *row);
+    void judge(EffectWindow *window, Watched &state, const QImage &tone, bool trust);
+    void darken(EffectWindow *window, Watched &state);
+    void tell(EffectWindow *window, Watched &state, const QImage &tone, bool atOnce);
+    bool inHand(const EffectWindow *window, const Watched &state) const;
     bool settled(const EffectWindow *window, const Watched &state) const;
     void keep(EffectWindow *window, const QImage &tone);
     QImage kept(EffectWindow *window);
-    void judge(EffectWindow *window, bool right);
+    void keptWas(EffectWindow *window, bool right);
     void followLook(QSettings &index);
 
     QHash<EffectWindow *, Watched> m_windows;
     QHash<QString, QImage> m_kept; // by program: what was last written, not to write it again
     QElapsedTimer m_clock;
+    QTimer m_ready; // the readings on their way are looked after
     QTimer m_later; // a change that came too soon after a reading is read when the pause is over
 };
 
