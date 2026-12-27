@@ -75,6 +75,14 @@ public:
             };
             connect(w, &EffectWindow::windowMaximizedStateChanged, this, changed);
             connect(w, &EffectWindow::windowFullScreenChanged, this, changed);
+            // (let go after a resize: the glow it had meanwhile, an older size's drawn out, is made for the size it has)
+            connect(w, &EffectWindow::windowFinishUserMovedResized, this, [this](EffectWindow *let) {
+                const auto found = m_runs.find(let);
+                if (found != m_runs.end() && found->drawnOut) {
+                    found->drawnOut = false;
+                    askFor(let, band(let->frameGeometry()));
+                }
+            });
         };
         connect(effects, &EffectsHandler::windowAdded, this, [this, watch](EffectWindow *w) {
             m_new.insert(w); // (its first lap comes when it is first the window in front)
@@ -259,6 +267,7 @@ private:
         qreal reach = 0;
         qreal gain = 1.0;
         int shape = -1;
+        qreal scale = 1; // (of the screen it was made for)
         QList<Piece> pieces;
         bool operator==(const Glow &other) const
         {
@@ -322,6 +331,7 @@ private:
         qint64 movedAt = -1;
         bool dirty = false; // (moved since its colours were read)
         bool touched = true; // (painted since its colours were read)
+        bool drawnOut = false; // (its glow is an older size's, see halo())
         qint64 fadeStart = -1; // (m_clock's time the window lost the focus: its light fades out, see fadeLevel())
     };
     // (how far the still glow reaches out of the window, in px, is a member now: m_reach, from the settings)
@@ -720,6 +730,11 @@ private:
     // card's scissor came out right in a nested KWin and wrong on the screen (the light flashed on and off).
     void clipped(GLTexture *texture, const Rect &device, const Region &deviceRegion, const RenderViewport &viewport, ShaderBinder &binder)
     {
+        clipped(texture, RectF(0, 0, device.width(), device.height()), device, deviceRegion, viewport, binder);
+    }
+    // (from: the part of the picture that is laid there, drawn out to its size)
+    void clipped(GLTexture *texture, const RectF &from, const Rect &device, const Region &deviceRegion, const RenderViewport &viewport, ShaderBinder &binder)
+    {
         const Region parts = deviceRegion.intersected(device);
         if (parts.isEmpty()) {
             return;
@@ -730,11 +745,12 @@ private:
         // output's place is added, as KWin's own effects do. Missing, the light was drawn far from its window on a
         // second screen and with a display scale, 2026-12-19; one screen at 0,0 hid it)
         const QPoint origin = viewport.scaledRenderRect().topLeft() - viewport.renderOffset();
+        const qreal kx = from.width() / device.width(), ky = from.height() / device.height();
         for (const Rect &r : parts.rects()) {
             QMatrix4x4 mvp = viewport.projectionMatrix();
             mvp.translate(r.x() + origin.x(), r.y() + origin.y());
             binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
-            texture->render(RectF(r.x() - device.x(), r.y() - device.y(), r.width(), r.height()), Region::infinite(), QSizeF(r.width(), r.height()));
+            texture->render(RectF(from.x() + (r.x() - device.x()) * kx, from.y() + (r.y() - device.y()) * ky, r.width() * kx, r.height() * ky), Region::infinite(), QSizeF(r.width(), r.height()));
         }
         glDisable(GL_BLEND);
     }
@@ -758,8 +774,29 @@ private:
             return;
         }
         const qint64 fieldKey = m_windowColours ? run.field.cacheKey() : 0;
-        const Glow wanted{size, m_left, m_right, fieldKey, m_reach, m_gain, int(m_shape), {}};
+        const Glow wanted{size, m_left, m_right, fieldKey, m_reach, m_gain, int(m_shape), viewport.scale(), {}};
         auto kept = std::find(run.halos.begin(), run.halos.end(), wanted);
+        // While the window is resized, the glow of the size it had is drawn out along its edges, the corners as they are:
+        // along an edge it is the same light all the way, and only its colours run. It was painted anew for every size,
+        // in the main memory and then sent to the graphics card: 7 to 10 ms of KWin's own time at each, more than half
+        // of a frame's (2026-12-27, "se provo a ridimensionare Elisa, va a scatti").
+        QSize cut; // (how much of its corners stays as it is)
+        if (kept == run.halos.end() && w->isUserResize()) {
+            const RectF inside = unlit(frame);
+            if (!inside.isEmpty()) {
+                const QSize corner(std::ceil((inside.x() - place.x()) * viewport.scale()) + 2, std::ceil((inside.y() - place.y()) * viewport.scale()) + 2);
+                kept = std::find_if(run.halos.begin(), run.halos.end(), [&](const Glow &one) {
+                    const auto room = [&corner](const QSize &of) {
+                        return of.width() > 2 * corner.width() + 8 && of.height() > 2 * corner.height() + 8;
+                    };
+                    return one.sameLook(wanted) && one.scale == viewport.scale() && room(one.size) && room(size);
+                });
+                if (kept != run.halos.end()) {
+                    cut = corner;
+                    run.drawnOut = true;
+                }
+            }
+        }
         if (kept == run.halos.end()) {
             const auto paint = [&](QPainter &painter) {
                 painter.setRenderHint(QPainter::Antialiasing, true);
@@ -890,6 +927,7 @@ private:
             kept = std::prev(run.halos.end());
         }
         const QList<Piece> pieces = kept->pieces;
+        const QSize madeFor = kept->size;
         ShaderBinder binder(ShaderTrait::MapTexture | ShaderTrait::Modulate);
         // (only inside the part of the screen being painted: see clipped())
         const auto draw = [&](const Region &where, qreal level) {
@@ -899,7 +937,29 @@ private:
             const float a = float(std::clamp(level, 0.0, 1.0));
             binder.shader()->setUniform(GLShader::Vec4Uniform::ModulationConstant, QVector4D(a, a, a, a));
             for (const Piece &piece : pieces) {
-                clipped(piece.picture.get(), piece.place.translated(device.topLeft()), where, viewport, binder);
+                if (cut.isEmpty()) {
+                    clipped(piece.picture.get(), piece.place.translated(device.topLeft()), where, viewport, binder);
+                    continue;
+                }
+                // (three stretches each way: a corner, what lies between, a corner)
+                const int fromX[4] = {0, cut.width(), madeFor.width() - cut.width(), madeFor.width()}, toX[4] = {0, cut.width(), size.width() - cut.width(), size.width()};
+                const int fromY[4] = {0, cut.height(), madeFor.height() - cut.height(), madeFor.height()}, toY[4] = {0, cut.height(), size.height() - cut.height(), size.height()};
+                for (int row = 0; row < 3; ++row) {
+                    for (int column = 0; column < 3; ++column) {
+                        const Rect part = piece.place & Rect(QPoint(fromX[column], fromY[row]), QPoint(fromX[column + 1], fromY[row + 1]));
+                        if (part.isEmpty()) {
+                            continue;
+                        }
+                        const auto onto = [](int at, const int *from, const int *to, int i) {
+                            return to[i] + qRound((at - from[i]) * (to[i + 1] - to[i]) / qreal(from[i + 1] - from[i]));
+                        };
+                        const Rect there(QPoint(onto(part.left(), fromX, toX, column), onto(part.top(), fromY, toY, row)),
+                                         QPoint(onto(part.right(), fromX, toX, column), onto(part.bottom(), fromY, toY, row)));
+                        if (!there.isEmpty()) {
+                            clipped(piece.picture.get(), RectF(part.translated(-piece.place.topLeft())), there.translated(device.topLeft()), where, viewport, binder);
+                        }
+                    }
+                }
             }
         };
         const qreal breath = run.level;
