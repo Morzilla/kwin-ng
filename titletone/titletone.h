@@ -47,6 +47,7 @@ private:
         qint64 notBefore = 0; // not before this time (ms of m_clock)
         qint64 readAt = -1000000; // when it was last read
         std::shared_ptr<Strip> strip; // the reading on its way
+        int failures = 0; // readings in a row that came to nothing
         QImage last; // what the last reading said
         bool seen = false; // (there was one)
         qint64 seenAt = 0;
@@ -72,6 +73,7 @@ private:
     void read(EffectWindow *window, Watched &state, bool atOnce);
     bool draw(EffectWindow *window, GLFramebuffer *target, const RectF &strip);
     void collect();
+    void failed(Watched &state);
     void drop(Watched &state);
     static bool rowOf(EffectWindow *window, const Strip &strip, QImage *row);
     void judge(EffectWindow *window, Watched &state, const QImage &tone, bool trust);

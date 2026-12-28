@@ -78,6 +78,8 @@ const qint64 MovingAgain = 1000; // ms, for a top that has given the bar two new
 const qint64 Lately = 10000; // ms
 const qint64 Still = 6000; // ms without a change after which it is taken as still again: a film that waits a moment at the end of its loop is not still
 const qint64 InHand = 30; // ms between two readings while the window is resized: at every new size its program draws, or nearly
+const qint64 Retry = 1000; // ms after which a reading that failed is made again, and how many times in a row
+const int Retries = 5;
 const qint64 AfterHand = 1200; // ms after a change of size in which the readings come at the quick pace
 
 QString programOf(const EffectWindow *window); // (with what is kept of each program, below)
@@ -186,6 +188,9 @@ void TitleToneEffect::watch(EffectWindow *window)
             want(changed);
         }
     });
+    // (not read while it is minimised, and it may come back without drawing anything: a film paused meanwhile had the dark
+    // bar until something moved in it)
+    connect(window, &EffectWindow::minimizedChanged, this, &TitleToneEffect::want);
     // what its program's title bar was the last time, at once (see keep()): the readings correct it if need be
     auto watched = m_windows.find(window);
     const QImage before = kept(window);
@@ -433,13 +438,16 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state, bool atOnce)
     const QSize size(std::ceil(strip.width()), Rows);
     std::unique_ptr<GLTexture> texture = GLTexture::allocate(GL_RGBA8, size);
     if (!texture) {
+        failed(state);
         return;
     }
     GLFramebuffer target(texture.get());
     if (!target.valid()) {
+        failed(state);
         return;
     }
     if (!draw(window, &target, strip)) {
+        failed(state);
         return;
     }
     state.strip = std::make_shared<Strip>();
@@ -463,6 +471,17 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state, bool atOnce)
     }
 }
 
+// A reading that came to nothing (a graphics card that was busy for a second) is made again, a few times: nothing else
+// may ask for one, in a window where nothing moves, and the bar stayed as it was, the dark one too.
+void TitleToneEffect::failed(Watched &state)
+{
+    if (state.failures < Retries) {
+        ++state.failures;
+        state.wanted = true;
+        state.notBefore = qMax(state.notBefore, m_clock.elapsed() + Retry);
+    }
+}
+
 // the strips the graphics card has finished
 void TitleToneEffect::collect()
 {
@@ -483,7 +502,10 @@ void TitleToneEffect::collect()
         const std::shared_ptr<Strip> done = std::move(it->strip);
         EffectWindow *window = it.key();
         QImage tone;
-        if (state != GL_TIMEOUT_EXPIRED && state != GL_WAIT_FAILED && !window->isDeleted() && window->decoration() && rowOf(window, *done, &tone)) {
+        if (state == GL_TIMEOUT_EXPIRED || state == GL_WAIT_FAILED) {
+            failed(*it);
+        } else if (!window->isDeleted() && window->decoration() && rowOf(window, *done, &tone)) {
+            it->failures = 0;
             judge(window, *it, tone, false);
         }
         if (it->wanted) {
@@ -642,13 +664,14 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
     // A window that was told the tone kept from its program's last start: in its first seconds a reading that says
     // otherwise is not believed. It is then that a window shows what it is not yet (Elisa: plain glass before its
     // header), and each such reading took the title bar back to the theme's colour and up again, 2026-12-15. A reading
-    // that agrees with what was kept settles it; after those seconds the readings decide, as for any window.
+    // that agrees with what was kept settles it; after those seconds the readings decide, as for any window. The reading
+    // of the settled look decides at once: it is asked for one time only, and was lost here (2026-12-28).
     if (state.fromKept) {
         // (a window made larger since it came, maximized for one, has the same row at another width)
         if (agree(tone, state.tone)) {
             state.fromKept = false;
             keptWas(window, true);
-        } else if (young) {
+        } else if (young && !trust) {
             again(2 * YoungPause);
             return;
         } else {
