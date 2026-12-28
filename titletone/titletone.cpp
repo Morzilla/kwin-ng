@@ -66,15 +66,22 @@ QString chattyFile()
     return folder.isEmpty() ? QString() : folder + QStringLiteral("/ng-titletone/debug");
 }
 #define Chatty (ChattyByEnvironment || QFileInfo::exists(chattyFile()))
-// When the top of a window is taken as moving (a film): by how long it has gone on changing, not by a count of readings.
+// When the top of a window is taken as moving (a film), and never in a window's first seconds (Young): when it has been
+// changing without a rest for Moving (a slow scene, of which the bar can follow each reading, too), or when it would give
+// the bar its third new colour within Lately.
 // Three readings in a row that differed were enough, a third of a second in a window just opened: Elisa, whose header
 // fades from one cover to the next, had the dark bar of a film over its grey header for seven seconds (2026-12-27).
-const qint64 Moving = 3000; // ms of change without a rest; and never in a window's first seconds (Young)
-const qint64 Drifting = 4000; // ms of a bar that had to follow all the time, each reading nearly the one before: a slow scene
+// The change without a rest alone was not: a film has cuts and still moments, the bar took the colours of each and stood
+// wrong over the next shot, all the film long (2026-12-28). A header changes once in a while, and is followed.
+const qint64 Moving = 3000; // ms
+const qint64 MovingAgain = 1000; // ms, for a top that has given the bar two new colours lately
+const qint64 Lately = 10000; // ms
 const qint64 Still = 6000; // ms without a change after which it is taken as still again: a film that waits a moment at the end of its loop is not still
 const qint64 InHand = 30; // ms between two readings while the window is resized: at every new size its program draws, or nearly
 const qint64 AfterHand = 1200; // ms after a change of size in which the readings come at the quick pace
 
+QString programOf(const EffectWindow *window); // (with what is kept of each program, below)
+bool readAnew(const QString &program);
 }
 
 TitleToneEffect::TitleToneEffect()
@@ -668,6 +675,7 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
             state.dark = false;
             state.calm = QImage();
             state.followedSince = -1;
+            state.news = {now, now}; // (a film that had only paused is known again at once)
             atRest();
             tell(window, state, tone, false);
             return;
@@ -721,9 +729,15 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
             state.followedSince = now;
         }
         state.followedAt = now;
-        if (now - state.followedSince >= Drifting && !young) {
-            darken(window, state);
+        if (now - state.followedSince >= Moving && !young && darken(window, state)) {
             return;
+        }
+        // (what a window shows at another size is no news, but one just opened is given its size then)
+        if (!near && !tone.isNull() && (young || now - state.resizedAt >= AfterHand)) {
+            if (newOnes(state, now) >= 2 && !young && darken(window, state)) {
+                return;
+            }
+            state.news.append(now);
         }
         atRest();
         tell(window, state, tone, near && now - state.followedSince > 0);
@@ -736,29 +750,49 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
         return;
     }
     state.steadySince = -1;
+    if (state.restlessSince < 0) {
+        state.restlessSince = now;
+    }
     // The top of the window does not stay (a film, an animation right under the title bar): a bar that took a frame
     // now and then would be a stale stripe of the picture. It becomes a plain dark bar, as players have around a
     // film, until the film has stopped. Then the readings also come at the slow pace.
-    if (state.restlessSince < 0) {
-        state.restlessSince = now;
-    } else if (now - state.restlessSince >= Moving && !young) {
-        darken(window, state);
+    if (now - state.restlessSince >= (newOnes(state, now) >= 2 ? MovingAgain : Moving) && !young && darken(window, state)) {
         return;
     }
     again(young || now - state.resizedAt < AfterHand ? YoungConfirm : Confirm);
 }
 
-void TitleToneEffect::darken(EffectWindow *window, Watched &state)
+// how many new colours the bar has been given lately
+int TitleToneEffect::newOnes(Watched &state, qint64 now)
 {
+    state.news.removeIf([now](qint64 at) {
+        return now - at > Lately;
+    });
+    return state.news.size();
+}
+
+// The plain dark bar, for a top that is taken as moving. Not for the programs whose top is known to be another picture
+// each time (TitleToneFresh, Elisa): it is a cover that fades, not a film, and somebody who goes quickly through the
+// tracks is to get the last one's colours, not a black bar.
+bool TitleToneEffect::darken(EffectWindow *window, Watched &state)
+{
+    if (readAnew(programOf(window))) {
+        state.news.clear(); // (and asked again when it has changed as much again)
+        state.restlessSince = -1;
+        state.followedSince = -1;
+        return false;
+    }
     QImage dark(2, 1, QImage::Format_RGB32);
     dark.fill(QColor(14, 15, 18));
     state.dark = true;
+    state.news.clear();
     state.calmSince = -1;
     state.restlessSince = -1;
     state.steadySince = -1;
     state.wanted = true;
     state.notBefore = m_clock.elapsed() + DarkPause;
     tell(window, state, dark, false);
+    return true;
 }
 
 // atOnce: without the decoration's fade from one row to the other (Breeze NG; a decoration that does not know of it

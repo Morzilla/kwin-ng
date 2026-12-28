@@ -52,6 +52,7 @@ private:
         qint64 seenAt = 0;
         qint64 resizedAt = -1000000; // when it last had another size, or was let go
         qint64 restlessSince = -1; // no two readings in a row have agreed since
+        QList<qint64> news; // when the bar was given a new colour, lately (see newOnes())
         qint64 steadySince = -1; // the readings have agreed since
         qint64 followedSince = -1; // the bar has gone along with a slow change since
         qint64 followedAt = 0;
@@ -74,7 +75,8 @@ private:
     void drop(Watched &state);
     static bool rowOf(EffectWindow *window, const Strip &strip, QImage *row);
     void judge(EffectWindow *window, Watched &state, const QImage &tone, bool trust);
-    void darken(EffectWindow *window, Watched &state);
+    static int newOnes(Watched &state, qint64 now);
+    bool darken(EffectWindow *window, Watched &state);
     void tell(EffectWindow *window, Watched &state, const QImage &tone, bool atOnce);
     bool inHand(const EffectWindow *window, const Watched &state) const;
     bool settled(const EffectWindow *window, const Watched &state) const;
