@@ -33,6 +33,7 @@ public:
 
     static bool supported();
 
+    void prePaintScreen(ScreenPrePaintData &data) override;
     bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override;
     bool isActive() const override;
     int requestedEffectChainPosition() const override
@@ -48,6 +49,8 @@ private:
         qint64 readAt = -1000000; // when it was last read
         std::shared_ptr<Strip> strip; // the reading on its way
         int failures = 0; // readings in a row that came to nothing
+        QImage pixels, row; // the strip as it was last read, and the row made of it
+        qreal opacity = -1; // (of the window then)
         QImage last; // what the last reading said
         bool seen = false; // (there was one)
         qint64 seenAt = 0;
@@ -57,6 +60,8 @@ private:
         qint64 steadySince = -1; // the readings have agreed since
         qint64 followedSince = -1; // the bar has gone along with a slow change since
         qint64 followedAt = 0;
+        bool fresh = false, freshAsked = false; // its program's top is another picture each time (TitleToneFresh)
+        qint64 followUntil = -1; // its top is on its way to another picture, and is read at each frame until then
         bool dark = false; // taken as moving: the bar is the plain dark one
         QImage calm; // and this is what its top has been since calmSince
         qint64 calmSince = -1;
@@ -70,12 +75,18 @@ private:
     void watch(EffectWindow *window);
     void want(EffectWindow *window);
     void soon(EffectWindow *window);
-    void read(EffectWindow *window, Watched &state, bool atOnce);
+    enum Reading {
+        Later, // taken up when the graphics card has done it
+        AtOnce, // waited for
+        Trusted, // waited for, and taken as it is
+    };
+    void read(EffectWindow *window, Watched &state, Reading how);
+    bool live(const EffectWindow *window, const Watched &state) const;
     bool draw(EffectWindow *window, GLFramebuffer *target, const RectF &strip);
     void collect();
     void failed(Watched &state);
     void drop(Watched &state);
-    static bool rowOf(EffectWindow *window, const Strip &strip, QImage *row);
+    static bool rowOf(EffectWindow *window, Watched &state, const Strip &strip, QImage *row);
     void judge(EffectWindow *window, Watched &state, const QImage &tone, bool trust);
     static int newOnes(Watched &state, qint64 now);
     bool darken(EffectWindow *window, Watched &state);

@@ -45,6 +45,7 @@ namespace
 const int Rows = 3; // how deep the strip is, in logical pixels: the first rows of the content, as they are
 const int Spread = 20; // a pixel takes the middle value of the 2 * Spread + 1 around it across the width
 const qint64 Pause = 300; // ms between two readings of one window (600 until 2026-12-28, when each still held KWin up)
+const qint64 FreshPause = 50; // the same for the programs whose top is another picture each time (TitleToneFresh): a fade is to be seen from its first steps
 const qint64 DarkPause = 600; // and of one whose top is taken as moving
 const qint64 Settle = 350; // ms a new window is left alone before its first reading
 const qint64 Confirm = 220; // ms after which a new reading is read again, to see that it stays
@@ -77,7 +78,8 @@ const qint64 Moving = 3000; // ms
 const qint64 MovingAgain = 1000; // ms, for a top that has given the bar two new colours lately
 const qint64 Lately = 10000; // ms
 const qint64 Still = 6000; // ms without a change after which it is taken as still again: a film that waits a moment at the end of its loop is not still
-const qint64 InHand = 30; // ms between two readings while the window is resized: at every new size its program draws, or nearly
+const qint64 InHand = 30; // ms between two readings while a window whose bar has no row is resized; one that has is read at each frame
+const qint64 Following = 400; // ms after the last change for which a top that is being followed is still read at each frame
 const qint64 Retry = 1000; // ms after which a reading that failed is made again, and how many times in a row
 const int Retries = 5;
 const qint64 AfterHand = 1200; // ms after a change of size in which the readings come at the quick pace
@@ -205,6 +207,36 @@ void TitleToneEffect::watch(EffectWindow *window)
     want(window);
 }
 
+// Read in the frame that shows it, and the bar with it (see prePaintScreen): a window being resized whose bar has a row, and one whose top is
+// on its way to another picture, of the programs known for it (see judge())
+bool TitleToneEffect::live(const EffectWindow *window, const Watched &state) const
+{
+    return !window->isDeleted() && !state.dark && !window->isUserMove() && ((window->isUserResize() && !state.tone.isNull()) || state.followUntil > m_clock.elapsed());
+}
+
+// The bar one to three frames behind the top of the window was seen while Elisa was resized (2026-12-28): read after
+// the frame had been painted, told when the graphics card was done, painted with the frame after that. Read here, before
+// anything of the frame is painted, the graphics card has only these three rows to draw and is waited for (some tenths of a
+// millisecond), and what the decoration is told now is painted in this very frame.
+void TitleToneEffect::prePaintScreen(ScreenPrePaintData &data)
+{
+    const qint64 now = m_clock.elapsed();
+    for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
+        if (!it->wanted || now < it->notBefore || !it->told || !live(it.key(), *it)) {
+            continue;
+        }
+        it->strip.reset(); // (one on its way is of an older picture; the context is current here)
+        it->wanted = false;
+        it->readAt = now;
+        it->notBefore = now;
+        read(it.key(), *it, AtOnce);
+        if (it->wanted) {
+            want(it.key());
+        }
+    }
+    effects->prePaintScreen(data);
+}
+
 // the window has another size: the next reading comes at once, and those of the next second at the quick pace
 void TitleToneEffect::soon(EffectWindow *window)
 {
@@ -216,7 +248,7 @@ void TitleToneEffect::soon(EffectWindow *window)
     found->resizedAt = now;
     // (not a window in its first moments, nor one taken as moving, whose readings keep their slow pace)
     if (!found->dark && now - found->born >= Settle) {
-        found->notBefore = qMin(found->notBefore, qMax(now, found->readAt + InHand));
+        found->notBefore = qMin(found->notBefore, live(window, *found) ? now : qMax(now, found->readAt + InHand));
     }
     want(window);
 }
@@ -281,6 +313,9 @@ bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const Render
             }
             continue;
         }
+        if (!isSettled && it->told && live(it.key(), *it)) {
+            continue; // (read before the frame: see prePaintScreen)
+        }
         if (it->strip && !isSettled) {
             continue; // (one is on its way; what it says decides when the next is wanted)
         }
@@ -288,8 +323,8 @@ bool TitleToneEffect::paintScreen(const RenderTarget &renderTarget, const Render
             const bool resized = !it.key()->isDeleted() && it.key()->isUserResize();
             it->wanted = false;
             it->readAt = now;
-            it->notBefore = now + (resized ? InHand : now - it->born < Young ? YoungPause : Pause);
-            read(it.key(), *it, isSettled);
+            it->notBefore = now + (resized ? InHand : now - it->born < Young ? YoungPause : it->fresh ? FreshPause : Pause);
+            read(it.key(), *it, isSettled ? Trusted : Later);
             if (isSettled) {
                 // (once, whatever the reading came to: a window that cannot be read is not asked again at every frame)
                 it->trusted = true;
@@ -421,7 +456,7 @@ bool TitleToneEffect::draw(EffectWindow *window, GLFramebuffer *target, const Re
 
 // The strip is drawn and its copying to the main memory begun; collect() takes it up when the graphics card has done it,
 // some milliseconds later. Waited for here, KWin stood still until the whole frame had been painted, glass and all.
-void TitleToneEffect::read(EffectWindow *window, Watched &state, bool atOnce)
+void TitleToneEffect::read(EffectWindow *window, Watched &state, Reading how)
 {
     if (window->isDeleted() || !window->hasDecoration() || !window->decoration() || window->isMinimized()) {
         if (Chatty) {
@@ -460,11 +495,12 @@ void TitleToneEffect::read(EffectWindow *window, Watched &state, bool atOnce)
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     GLFramebuffer::popFramebuffer();
     state.strip->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (atOnce) {
+    if (how != Later) {
         const std::shared_ptr<Strip> done = std::move(state.strip);
         QImage tone;
-        if (rowOf(window, *done, &tone)) {
-            judge(window, state, tone, true);
+        if (rowOf(window, state, *done, &tone)) {
+            state.failures = 0;
+            judge(window, state, tone, how == Trusted);
         }
     } else if (!m_ready.isActive()) {
         m_ready.start();
@@ -504,7 +540,7 @@ void TitleToneEffect::collect()
         QImage tone;
         if (state == GL_TIMEOUT_EXPIRED || state == GL_WAIT_FAILED) {
             failed(*it);
-        } else if (!window->isDeleted() && window->decoration() && rowOf(window, *done, &tone)) {
+        } else if (!window->isDeleted() && window->decoration() && rowOf(window, *it, *done, &tone)) {
             it->failures = 0;
             judge(window, *it, tone, false);
         }
@@ -518,7 +554,7 @@ void TitleToneEffect::collect()
 }
 
 // the row of colours in a strip that has been read, null when there is none to continue; false: it cannot be told
-bool TitleToneEffect::rowOf(EffectWindow *window, const Strip &strip, QImage *row)
+bool TitleToneEffect::rowOf(EffectWindow *window, Watched &state, const Strip &strip, QImage *row)
 {
     QImage image(strip.size, QImage::Format_RGBA8888);
     if (image.isNull() || image.width() < 2 * Spread + 1 || image.height() < Rows) {
@@ -533,6 +569,12 @@ bool TitleToneEffect::rowOf(EffectWindow *window, const Strip &strip, QImage *ro
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     if (!data) {
         return false;
+    }
+    // (most readings find what the one before found: something else in the window moved)
+    const qreal opacity = window->opacity();
+    if (state.opacity == opacity && state.pixels == image) {
+        *row = state.row;
+        return true;
     }
 
     // One row of colours as wide as the window, for the decoration to draw down its title bar: the bar then meets the
@@ -566,7 +608,7 @@ bool TitleToneEffect::rowOf(EffectWindow *window, const Strip &strip, QImage *ro
             column[x * 3 + c] = uchar(channel[c][Rows / 2]);
         }
     }
-    const double alpha = double(alphaSum) / (255.0 * Rows * width) * window->opacity();
+    const double alpha = double(alphaSum) / (255.0 * Rows * width) * opacity;
     QImage tone;
     if (!holes && alpha >= 0.97) {
         // (the outermost pixels belong to the window's edge, an outline or a rounded corner: the colour beside them)
@@ -633,6 +675,9 @@ bool TitleToneEffect::rowOf(EffectWindow *window, const Strip &strip, QImage *ro
                                                                                 .arg(width)
                                                                                 .arg(QColor(tone.pixel(0, 0)).name(), QColor(tone.pixel(width / 2, 0)).name(), QColor(tone.pixel(width - 1, 0)).name()));
     }
+    state.pixels = image;
+    state.opacity = opacity;
+    state.row = tone;
     *row = tone;
     return true;
 }
@@ -707,6 +752,10 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
         return;
     }
 
+    if (!young && !state.freshAsked) {
+        state.freshAsked = true; // (once for a window: it reads a file)
+        state.fresh = readAnew(programOf(window));
+    }
     const bool rows = state.told && !tone.isNull() && !state.tone.isNull(); // (from colours to colours)
     // While it is resized, and for a moment after, the bar goes along with the top of the window, reading by reading and
     // without the fade: each differs little from the one before. A top that is suddenly another one (a film, a
@@ -732,6 +781,20 @@ void TitleToneEffect::judge(EffectWindow *window, Watched &state, const QImage &
         // (what the bar has)
         atRest();
         state.followedSince = -1;
+        if (state.followUntil > now) {
+            tell(window, state, tone, true); // (the last little steps of a fade)
+        }
+        return;
+    }
+    // The programs whose top is another picture each time (Elisa, whose header fades from one cover to the next): the
+    // bar goes along with the fade, frame by frame. It waited for the fade to end, then for a second reading, and then
+    // faded by itself: 0.6 s behind (2026-12-28). Not in a window's first seconds, which show what it is not yet.
+    if (rows && !young && state.fresh) {
+        state.followUntil = now + Following;
+        atRest();
+        tell(window, state, tone, true);
+        state.notBefore = now;
+        want(window);
         return;
     }
     if (steady) {
