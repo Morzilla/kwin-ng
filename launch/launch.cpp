@@ -45,6 +45,11 @@
 #include "ngcatalogue.h" // (ng/ngcatalogue.h: the languages of the texts)
 #include "iconink.h" // (ng/iconink.h: an icon of one fixed colour in another)
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusVariant>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -147,6 +152,9 @@ const int Settled = 80; // ms a held window's look has to stay the same before i
 const int HoldLongest = 1500; // ms a program's window is held back at most, waiting for it to show something
 const int GrowTime = 260; // ms a pre-screen of the kind "grow" takes to come out of the point where the program was started
 const int GlideTime = 200; // ms the pre-screen takes to the size of a window that came with its own
+const int Refused = 30000; // ms the window of a start is still turned away after its pre-screen was closed: see dismiss()
+const int RefusedMore = 3000; // and once one of its windows has come, for a second one
+const int Asks = 1200; // ms a window that was told to close is kept unseen: still there then, it has something to ask
 const int AfterOver = 2500; // ms a pre-screen stays after a start that was told over without a window
 
 // The debugging aids are switched on by hand, with a file or a folder made in $XDG_RUNTIME_DIR/ng-launch (they can be
@@ -290,6 +298,16 @@ public:
         }
         const qreal ratio = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
         painter->drawPixmap(where, BreezeNg::inkedIcon(m_icon.pixmap(where.size(), ratio), m_kind == Chosen::Outline ? QColor(255, 255, 255) : m_ink));
+    }
+
+    std::function<void()> closed; // called when it was closed by the user (KWin hides it; when it is deleted this is not called)
+
+    void hideEvent(QHideEvent *event) override
+    {
+        QRasterWindow::hideEvent(event);
+        if (closed) {
+            std::exchange(closed, {})();
+        }
     }
 
     // how large the pill of the kind "discreet" is: the icon, what it says, and no wider than 420
@@ -897,6 +915,8 @@ private:
         QStringList alike; // all the programs that name the start's icon, when they are several: it may be any of them
         bool sure = true; // "program" is the one that is starting, or the likeliest of those (see started())
         bool recognised = false; // of several, the one that is starting was told by its process (see recognise())
+        QString entry; // its desktop file, as it is installed ("program" may be spelt as its windows say it)
+        QList<uint> tray; // the processes that had an icon in the system tray when the start began: see askTray()
         QString name;
         QIcon icon;
         QPointer<PreScreen> screen;
@@ -1170,8 +1190,10 @@ private:
         Start *start = begin(token, program, icon, service->name(), sure ? service->categories() : QStringList());
         start->alike = alike;
         start->sure = sure;
+        start->entry = program;
         start->lastProcess = alike.isEmpty() ? 0 : lastProcess();
         keepBefore(start);
+        askTray(token);
         if (!sure) {
             start->name = sameName ? service->name() : QString();
             start->shape = Shape::Generic;
@@ -1227,9 +1249,207 @@ private:
                     return;
                 }
             }
+            if (inTray(start)) {
+                end(token, QStringLiteral("it is running already, in the system tray"));
+                return;
+            }
             show(&start);
             return;
         }
+    }
+
+    // ---- a program that is running with no window
+
+    // A program closed into its icon in the system tray (Slack, Telegram, Teams) is running: its start only brings the
+    // window back, at once, and the pre-screen of a loading program is wrong there. It has no window to know it by, as
+    // keepBefore() does. So the tray is asked, at every start, which processes have an icon in it: a few calls, none of
+    // them waited for, answered long before the moment of the pre-screen. (His find, 2026-12-28.)
+    void askTray(const QString &token)
+    {
+        QDBusMessage items = QDBusMessage::createMethodCall(QStringLiteral("org.kde.StatusNotifierWatcher"), QStringLiteral("/StatusNotifierWatcher"),
+                                                            QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+        items << QStringLiteral("org.kde.StatusNotifierWatcher") << QStringLiteral("RegisteredStatusNotifierItems");
+        items.setAutoStartService(false);
+        auto *asked = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(items, 2000), this);
+        connect(asked, &QDBusPendingCallWatcher::finished, this, [this, token](QDBusPendingCallWatcher *answer) {
+            answer->deleteLater();
+            const QDBusPendingReply<QDBusVariant> reply = *answer;
+            if (reply.isError()) {
+                return; // (no tray)
+            }
+            QStringList owners;
+            const QStringList icons = reply.value().variant().toStringList();
+            for (const QString &icon : icons) {
+                const QString owner = icon.section(QLatin1Char('/'), 0, 0); // (":1.60/StatusNotifierItem")
+                if (!owner.isEmpty() && !owners.contains(owner)) {
+                    owners.append(owner);
+                }
+            }
+            for (const QString &owner : std::as_const(owners)) {
+                QDBusMessage process = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
+                                                                      QStringLiteral("org.freedesktop.DBus"), QStringLiteral("GetConnectionUnixProcessID"));
+                process << owner;
+                auto *whose = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(process, 2000), this);
+                connect(whose, &QDBusPendingCallWatcher::finished, this, [this, token](QDBusPendingCallWatcher *answer) {
+                    answer->deleteLater();
+                    const QDBusPendingReply<uint> pid = *answer;
+                    if (!pid.isError()) {
+                        hasIcon(token, pid.value());
+                    }
+                });
+            }
+        });
+    }
+    void hasIcon(const QString &token, uint pid)
+    {
+        for (Start &start : m_starts) {
+            if (start.token == token) {
+                start.tray.append(pid);
+                if (start.screen && !start.windowCame && inTray(start)) { // (an answer that came late)
+                    end(token, QStringLiteral("it is running already, in the system tray"));
+                }
+                return;
+            }
+        }
+    }
+    bool inTray(const Start &start) const
+    {
+        const KService::Ptr service = start.sure && !start.tray.isEmpty() ? KService::serviceByDesktopName(start.entry) : KService::Ptr();
+        return service && std::any_of(start.tray.cbegin(), start.tray.cend(), [&](uint pid) {
+            return isOf(pid, service, start.token);
+        });
+    }
+    // Whether a process is of a program: by the unit of systemd it runs in, or by its command (a program started by a
+    // script or by a panel outside systemd is in no unit of its own). Not the process of this very start.
+    static bool isOf(uint pid, const KService::Ptr &service, const QString &token)
+    {
+        const auto contents = [pid](const char *name) {
+            QFile file(QStringLiteral("/proc/%1/%2").arg(pid).arg(QLatin1String(name)));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        if (!token.isEmpty() && contents("environ").split('\0').contains("XDG_ACTIVATION_TOKEN=" + token.toUtf8())) {
+            return false;
+        }
+        const QString entry = service->desktopEntryName();
+        QString unit = QString::fromUtf8(contents("cgroup")).trimmed().section(QLatin1Char('/'), -1);
+        unit.replace(QLatin1String("\\x2d"), QLatin1String("-"));
+        for (const QString &before : {QStringLiteral("app-"), QStringLiteral("app-flatpak-")}) {
+            const QString named = before + entry;
+            if (!unit.startsWith(named, Qt::CaseInsensitive)) {
+                continue;
+            }
+            const QString rest = unit.mid(named.size()); // ("@ID.service", "-PID.scope")
+            if (rest.startsWith(QLatin1Char('@')) || rest == QLatin1String(".service") || (rest.startsWith(QLatin1Char('-')) && rest.size() > 1 && rest.at(1).isDigit())) {
+                return true;
+            }
+        }
+        const auto last = [](const QString &path) {
+            return path.section(QLatin1Char('/'), -1);
+        };
+        // (what stands before a program's own command says nothing of which program it is)
+        static const QStringList carriers{QStringLiteral("env"), QStringLiteral("sh"), QStringLiteral("bash"), QStringLiteral("flatpak"), QStringLiteral("snap"), QStringLiteral("bwrap"),
+                                          QStringLiteral("java"), QStringLiteral("node"), QStringLiteral("perl"), QStringLiteral("gjs"), QStringLiteral("electron"), QStringLiteral("wine")};
+        const auto carries = [](const QString &command) {
+            return command.isEmpty() || carriers.contains(command) || command.startsWith(QLatin1String("python"));
+        };
+        QStringList words = KShell::splitArgs(service->exec());
+        while (!words.isEmpty() && (last(words.constFirst()) == QLatin1String("env") || (words.constFirst().contains(QLatin1Char('=')) && !words.constFirst().startsWith(QLatin1Char('/'))))) {
+            words.removeFirst();
+        }
+        const QString command = last(words.value(0));
+        if (carries(command)) {
+            return false;
+        }
+        const QList<QByteArray> arguments = contents("cmdline").split('\0');
+        const QString own = last(QString::fromUtf8(arguments.value(0)));
+        return own == command || last(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid))) == command
+            || (carries(own) && last(QString::fromUtf8(arguments.value(1))) == command);
+    }
+
+    // ---- a pre-screen closed by the user
+
+    // Closed while the program loads, the pre-screen went and the program's window came up all the same, some seconds
+    // later (his find, 2026-12-28). It is that window the user closes, before it is there: when it comes it is told to
+    // close, as its own button would, and is not painted meanwhile. Not the process ended: a program is not cut off in
+    // the middle of its start, and one that stays in the tray when it is closed does so. A window still there a second
+    // later has something to ask, and is shown.
+    struct Dismissed {
+        QString token;
+        QStringList programs;
+        QElapsedTimer since;
+        qint64 until = Refused;
+    };
+    void dismiss(const QString &token)
+    {
+        for (const Start &start : std::as_const(m_starts)) {
+            if (start.token != token) {
+                continue;
+            }
+            const QPointer<Window> its = start.windowCame ? start.window : nullptr;
+            Dismissed gone;
+            gone.token = token;
+            if (start.sure) {
+                gone.programs = {start.program, start.entry};
+            } else {
+                gone.programs = start.alike;
+            }
+            gone.programs.removeAll(QString());
+            gone.since.start();
+            m_dismissed.append(gone);
+            end(token, QStringLiteral("it was closed by the user"));
+            if (its && !its->isDeleted()) {
+                refuse(its); // (it was there already, held back)
+            }
+            return;
+        }
+    }
+    // whether a window that has just come is one the user closed before it was there
+    bool dismissed(Window *window)
+    {
+        m_dismissed.removeIf([](const Dismissed &gone) {
+            return gone.since.elapsed() > gone.until;
+        });
+        const QString token = window->activationToken(), program = programOf(window);
+        for (Dismissed &gone : m_dismissed) {
+            // (by its token; by its name only if there is none, and the program was not started again meanwhile)
+            const bool named = !program.isEmpty() && gone.programs.contains(program, Qt::CaseInsensitive);
+            if (token.isEmpty() ? named && !find(program) : token == gone.token) {
+                gone.until = qMin(gone.until, gone.since.elapsed() + RefusedMore);
+                return true;
+            }
+        }
+        return false;
+    }
+    void refuse(Window *window)
+    {
+        EffectWindow *w = window->effectWindow();
+        if (!w) {
+            return;
+        }
+        tell(QStringLiteral("%1: its pre-screen was closed, so is its window").arg(programOf(window)));
+        w->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+        w->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
+        m_unseen.insert(w);
+        w->addRepaintFull();
+        const bool inTaskbar = !window->skipTaskbar();
+        if (inTaskbar) {
+            window->setSkipTaskbar(true);
+        }
+        const QPointer<Window> kept(window);
+        QTimer::singleShot(Asks, this, [this, kept, inTaskbar] {
+            EffectWindow *still = kept && !kept->isDeleted() ? kept->effectWindow() : nullptr;
+            if (!still) {
+                return;
+            }
+            tell(QStringLiteral("%1: told to close, it is still there: shown").arg(programOf(kept)));
+            if (inTaskbar) {
+                kept->setSkipTaskbar(false);
+            }
+            still->setData(WindowClosedGrabRole, QVariant());
+            m_unseen.remove(still);
+            still->addRepaintFull();
+        });
+        window->closeWindow();
     }
 
     // Which of the programs with one icon this start is of. The process that was started has the start's token in its
@@ -1295,6 +1515,7 @@ private:
                 continue; // (a helper on the way to the program, or two programs with one command)
             }
             start->program = asRemembered(found->desktopEntryName());
+            start->entry = found->desktopEntryName();
             start->name = found->name();
             start->shape = shapeOf(found->desktopEntryName(), found->categories());
             start->sure = true;
@@ -1442,6 +1663,12 @@ private:
             return;
         }
         start->placed = known.isValid();
+        // (told from inside KWin's closing of it: the start is ended, and the pre-screen deleted, when that is done)
+        screen->closed = [this, token = start->token] {
+            QTimer::singleShot(0, this, [this, token] {
+                dismiss(token);
+            });
+        };
         connect(window, &Window::interactiveMoveResizeFinished, this, [this, token = start->token] {
             for (Start &moved : m_starts) {
                 if (moved.token == token) {
@@ -1745,6 +1972,10 @@ private:
             guard();
         });
         tell(QStringLiteral("a window: desktop file \"%1\", class \"%2\", caption \"%3\", %4, taken for %5, token \"%6\"").arg(window->desktopFileName(), w->windowClass(), w->caption(), rectText(w->frameGeometry()), programOf(window), window->activationToken()));
+        if (dismissed(window)) {
+            refuse(window);
+            return;
+        }
         Start *start = startOf(window);
         if (!start) {
             return;
@@ -2378,7 +2609,7 @@ public:
         if (chatty() && QFileInfo::exists(aid(QStringLiteral("film-active")))) {
             return true;
         }
-        return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty() || m_shot.wanted || m_shot.picture;
+        return !m_held.isEmpty() || !m_looking.isEmpty() || !m_again.isEmpty() || m_film.running || !m_growing.isEmpty() || !m_unseen.isEmpty() || m_shot.wanted || m_shot.picture;
     }
 
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
@@ -2901,7 +3132,8 @@ private:
         std::function<void()> taken; // once the picture is there: the pre-screen goes, the window is painted
         std::function<void()> then; // once it has faded
     };
-    QSet<EffectWindow *> m_unseen; // pre-screens no longer painted, until they are deleted
+    QSet<EffectWindow *> m_unseen; // pre-screens no longer painted, until they are deleted; and windows told to close: see refuse()
+    QList<Dismissed> m_dismissed; // starts whose pre-screen was closed: their windows are not wanted
     Shot m_shot; // the hand-over of a pre-screen to its window: see take()
     QHash<EffectWindow *, QElapsedTimer> m_looking; // (a debugging aid: see look())
     struct Again {
