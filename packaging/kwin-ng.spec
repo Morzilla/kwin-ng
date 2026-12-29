@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: CC0-1.0
-%global commit      9847a89bb4f4bbeb43e2a74ff2e312ed7da5bd47
+%global commit      699a0e31fcdcf4e457ed2d851fbe85d7661acc43
 %global shortcommit %(c=%{commit}; echo ${c:0:7})
-%global snapdate    202612201720
+%global snapdate    202612291812
 # snapdate: date and time of the commit (YYYYMMDDHHMM), so that two snapshots of one day sort in order
 
 # The effects are C++ plugins of KWin's: they use what KWin keeps for itself, and are good for the one version of
@@ -86,6 +86,13 @@ SCRIPT
 %{_sysconfdir}/xdg/plasma-workspace/env/kwin-ng.sh
 
 %changelog
+* Tue Dec 29 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612291812git699a0e3-1
+- NG Title Tone: the bar changes in the same frame as the top of the window, also while it is resized
+- NG Title Tone: what is kept of a program goes with the look, and nothing is kept for programs that change at every start
+- NG Launch: none for a program in the tray, and closing the pre-screen closes the program's window
+- NG Launch: the pre-screen glides to the window's size at a program's first start
+- NG Edge Light: lighter on the graphics card, no spokes round the corners, no trace left behind
+
 * Sun Dec 20 2026 Morzilla <3956663+Morzilla@users.noreply.github.com> - 0.1^202612201720git9847a89-1
 - NG Edge Light: a light round the window in front (Aurora), fading out when the window goes to the background; halo, glass or both shapes
 
