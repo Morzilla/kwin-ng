@@ -1,6 +1,6 @@
 # KWin NG
 
-Two effects for KWin (Plasma 6, Wayland), part of the [NG desktop](https://github.com/Morzilla/breeze-ng):
+Three effects for KWin (Plasma 6, Wayland), part of the [NG desktop](https://github.com/Morzilla/breeze-ng):
 
 - **NG Launch** — when a program starts, a *pre-screen* opens at once where the program's window was the last
   time, with the same size and the look of its window. It is a real window of the compositor: it can be moved,
@@ -8,8 +8,10 @@ Two effects for KWin (Plasma 6, Wayland), part of the [NG desktop](https://githu
   content. It replaces the icon that bounces beside the pointer.
 - **NG Title Tone** — the title bar continues the top of the window: programs that paint their own colours
   (Slack, VS Code, Elisa, a video player) no longer sit under a title bar of another colour.
+- **NG Edge Light** — with Breeze NG's look Aurora a soft light runs round the edge of the window in front, and fades
+  out when the window goes to the background.
 
-Both are C++ plugins of KWin. **They are tied to the exact KWin version they were built for** and must be built
+All are C++ plugins of KWin. **They are tied to the exact KWin version they were built for** and must be built
 again after every update of KWin.
 
 ## What each one needs
@@ -17,6 +19,7 @@ again after every update of KWin.
 | Effect | Works with | Notes |
 |---|---|---|
 | NG Launch | any window decoration | with Breeze NG Aurora the pre-screen has the glass and the lights of the windows |
+| NG Edge Light | the Breeze NG window decoration, look Aurora | its switch and its colours are in Breeze NG's settings, page "Windows" |
 | NG Title Tone | the Breeze NG window decoration | the effect hands the colours to the decoration, which draws them; other decorations ignore them |
 
 ## Install
