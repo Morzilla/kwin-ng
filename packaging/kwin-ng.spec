@@ -14,7 +14,7 @@
 Name:           kwin-ng
 Version:        0.1^%{snapdate}git%{shortcommit}
 Release:        1%{?dist}
-Summary:        NG Launch and NG Title Tone, two effects of KWin's for the NG desktop
+Summary:        NG Launch, NG Title Tone and NG Edge Light, effects of KWin's for the NG desktop
 License:        GPL-2.0-or-later AND LGPL-2.0-or-later
 URL:            https://github.com/Morzilla/kwin-ng
 Source0:        %{url}/archive/%{commit}/kwin-ng-%{shortcommit}.tar.gz
@@ -38,7 +38,7 @@ Requires:       kwin
 Enhances:       breeze-ng
 
 %description
-Two effects of KWin's, for Wayland sessions.
+Three effects of KWin's, for Wayland sessions.
 
 NG Launch: when a program is started, a window with the shape of what is
 coming appears at once where the program's window will be, in place of the
@@ -48,6 +48,9 @@ Breeze NG's settings, page "Program start".
 
 NG Title Tone: the title bar of Breeze NG's decoration continues the colours
 of the top of the window.
+
+NG Edge Light: with Breeze NG's look Aurora a soft light runs round the edge of
+the window in front. It is in Breeze NG's settings, page "Windows".
 
 The effects are built for one version of KWin. After an update of KWin they
 stay switched off, without harm, until this package has been built again for

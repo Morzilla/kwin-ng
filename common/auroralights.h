@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.0-or-later
 // (A copy of ng/auroralights.h of Breeze NG, github.com/Morzilla/breeze-ng: the pre-screen of NG Launch paints the
 // glass of a Breeze NG Aurora window with it. Changed there first.)
-// (A copy of ng/auroralights.h of Breeze NG, github.com/Morzilla/breeze-ng: the pre-screen of NG Launch paints the
-// glass of a Breeze NG Aurora window with it. Changed there first.)
 // Breeze NG Aurora: the lights in a window's corners, one way to paint them, shared by the widget style, the window
 // decoration and the Kirigami plugin.
 //
